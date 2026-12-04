@@ -82,11 +82,12 @@ if the metasearch layer returns no results. Search results remain discovery
 candidates only: every page/PDF must still pass university-domain, course-name,
 and curriculum-signal validation before it is stored as source-backed evidence.
 
-When NUST is selected, CogNet also tries the official SEECS BS Computer Science
-programme curriculum URL documented in the NUST Prospectus 2025. This deterministic
-seed avoids making NUST discovery wholly dependent on third-party search engines.
-The fetched page must pass the same validation rules; the seed is not treated as
-proof that a course document was successfully retrieved.
+The selected-university discovery logic is institution-agnostic. It derives
+likely academic hostnames from the university name and acronym entered by the
+student, then searches those official-domain candidates first. No single
+institution is privileged or hardcoded. Domain guesses are discovery hints only;
+retrieved documents must still pass source, course-relevance, and curriculum
+validation before being accepted.
 
 The GraphRAG input manifest now retains source tier, institution, and source title
 metadata along with source URL and extracted text.
@@ -94,12 +95,13 @@ metadata along with source URL and extracted text.
 
 ## Retrieval performance update
 
-The retrieval workflow now attempts selected-university sources first. For NUST,
-it checks the official SEECS BS Computer Science programme page and the official
-NUST Prospectus 2025 before running general web discovery. If a selected-
-university source passes curriculum validation, searches for other local and
-international universities are skipped for that course. PDF text extraction is
-cached during the assessment so a multi-course prospectus is not parsed repeatedly.
+The retrieval workflow now attempts the university entered in the student profile
+first, for every institution name. It derives likely official domains from the
+entered name and acronym, and filters Tier 1 candidates to matching academic hosts.
+If a selected-university source passes curriculum validation, searches for other
+local and international universities are skipped for that course. PDF text
+extraction is cached during the assessment so a multi-course prospectus is not
+parsed repeatedly.
 
 If the selected-university sources fail validation, fallback discovery is limited
 to a smaller number of queries with shorter network timeouts. This reduces waiting
@@ -140,8 +142,22 @@ This intentionally makes the evidence label more conservative. A prospectus page
 ### Validation performed for strict topic validation
 
 - `py_compile` passed for both application modules.
-- Synthetic tests verify that NUST, Computer Science and the course title are rejected as topics.
+- Synthetic tests verify that institution names, Computer Science and the course title are rejected as topics.
 - Synthetic tests verify that a genuine topic requires an exact quote in a curriculum-context passage.
 - Synthetic tests verify that `GraphRAG-grounded` additionally requires a typed topic entity, indexed text unit, and course-linked relationship.
 - Synthetic tests verify that a non-curriculum navigation passage cannot ground a topic.
-- No live NUST retrieval or Streamlit Cloud run was performed in this environment.
+- No live university retrieval or Streamlit Cloud run was performed in this environment.
+
+
+## Dynamic university prioritization (current update)
+
+The university entered in the student profile is always the first retrieval tier.
+The application derives likely academic domains from the entered institution name
+and acronym (for example, `SZABIST`, `NUST`, `University of Karachi`, or `Institute
+of Business Management`). No institution-specific branch is required. Candidate
+URLs are discovery hints only: downloaded curriculum content must still pass
+institution/domain, course-relevance, and curriculum-content validation. If the
+entered university has no validated source for a course, retrieval proceeds to
+other universities in the same country and then international universities.
+Fallback sources retain their actual institution/source tier and must never be
+labelled as curriculum from the student's selected university.

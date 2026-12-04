@@ -609,13 +609,46 @@ class BackgroundRAGPreparer:
 
     @staticmethod
     def _host_is_university(host):
-        """Conservative domain heuristic; search snippets are never treated as proof."""
-        host = (host or "").lower().split(":")[0]
-        academic_suffixes = (".edu", ".edu.pk", ".ac.uk", ".ac.in", ".ac.za",
-                             ".edu.au", ".edu.sg", ".edu.my", ".ac.jp", ".ac.kr",
-                             ".edu.cn", ".ac.ae", ".edu.sa", ".edu.eg", ".edu.br",
-                             ".edu.mx", ".edu.ca")
+        """Recognize common academic domain suffixes across countries."""
+        host = (host or "").lower().split(":")[0].strip(".")
+        academic_suffixes = (
+            ".edu", ".ac", ".edu.pk", ".ac.pk", ".edu.in", ".ac.in",
+            ".ac.uk", ".edu.uk", ".ac.za", ".edu.au", ".ac.au",
+            ".edu.sg", ".ac.sg", ".edu.my", ".ac.my", ".ac.jp", ".edu.jp",
+            ".ac.kr", ".edu.kr", ".edu.cn", ".ac.cn", ".ac.ae", ".edu.ae",
+            ".edu.sa", ".ac.sa", ".edu.eg", ".edu.br", ".edu.mx", ".edu.ca",
+            ".ac.nz", ".edu.nz", ".ac.th", ".edu.tr", ".edu.bd", ".ac.bd",
+            ".edu.lk", ".ac.lk", ".edu.np", ".ac.id", ".edu.ph", ".ac.ir",
+        )
         return host.endswith(academic_suffixes)
+
+    @staticmethod
+    def _university_domain_candidates(university):
+        """Derive likely official academic domains from the institution entered by the user.
+
+        This is intentionally generic: no university is privileged or hardcoded.
+        Guessed domains are discovery hints only; the fetched page must still pass
+        institution, course-relevance and curriculum-content checks.
+        """
+        import re
+        raw = str(university or "").strip().lower()
+        words = re.findall(r"[a-z0-9]+", raw)
+        if not words:
+            return []
+        compact = "".join(words)
+        stop = {"the", "of", "and", "for", "at", "in"}
+        acronym_all = "".join(w[0] for w in words if w)
+        acronym_significant = "".join(w[0] for w in words if w not in stop and w)
+        stems = list(dict.fromkeys(
+            x for x in (compact, acronym_all, acronym_significant)
+            if x and len(x) >= 2
+        ))
+        # Interleave stems by the most common academic suffixes so acronym
+        # domains are included in the first bounded search batch.
+        suffixes = (".edu.pk", ".ac.pk", ".edu", ".ac", ".pk")
+        return list(dict.fromkeys(
+            stem + suffix for suffix in suffixes for stem in stems
+        ))
 
     @staticmethod
     def _course_relevance(course, content):
@@ -754,70 +787,66 @@ class BackgroundRAGPreparer:
         return found
 
     def _search_university_domain(self, course, degree, university, country):
-        """Search the selected institution first; return ranked candidate URLs."""
+        """Prioritize the university entered by the student for every assessment.
+
+        There are no institution-specific branches. Search is constrained to
+        domains derived from the entered university name/acronym, and only
+        academic hosts matching that institution are returned as Tier 1.
+        Search snippets discover candidates; downloaded page/PDF content is
+        still validated by _process_url before acceptance.
+        """
         from urllib.parse import urlparse
-        uni_parts = [part.lower() for part in university.split() if len(part) > 3]
-        base = university.lower().replace(" ", "").replace("&", "").replace(".", "")
-        domains = [f"{base}.edu.pk", f"{base}.pk", f"{base}.edu"]
-        words = university.split()
-        if len(words) >= 2:
-            acronym = "".join(word[0].lower() for word in words if word and word[0].isalpha())
-            domains += [f"{acronym}.edu.pk", f"{acronym}.pk", f"{acronym}.edu"]
+        import re
+
+        university = str(university or "").strip()
+        if not university:
+            self._log(f"{course}: no university entered; selected-university tier skipped.")
+            return []
+
+        uni_parts = [part.lower() for part in re.findall(r"[a-z0-9]+", university)
+                     if len(part) > 2 and part.lower() not in {"the", "of", "and", "for", "at", "in"}]
+        domains = self._university_domain_candidates(university)
+        # Include a small set of high-yield exact-institution queries and likely
+        # domain-constrained searches. This keeps discovery bounded on Streamlit.
         queries = [
             f'"{course}" "{university}" "{degree}" syllabus',
             f'"{course}" "{university}" course outline curriculum',
-            f'"{course}" "{university}" syllabus filetype:pdf',
-            f'"{course}" "{university}" learning outcomes credit hours',
         ]
-        queries += [f'"{course}" syllabus site:{domain}' for domain in domains[:2]]
-        candidates = []
-        # Official NUST/SEECS BSCS curriculum pages are used as a deterministic
-        # seed when NUST is selected. This avoids depending entirely on public
-        # search-engine availability in Streamlit Cloud. The page is still
-        # fetched and must pass the same course relevance/curriculum validation.
-        uni_key = re.sub(r"[^a-z0-9]+", "", university.lower())
-        if uni_key in {"nust", "nationaluniversityofsciencesandtechnology"}:
-            candidates.extend([
-                {"url": "https://seecs.nust.edu.pk/program/bachelor-of-science-in-computer-science-2023-and-onwards-intake",
-                 "title": "NUST SEECS — BS Computer Science programme and curriculum",
-                 "snippet": "Official NUST SEECS BS Computer Science programme curriculum",
-                 "source_tier": "selected_university", "institution": university},
-                {"url": "https://nust.edu.pk/wp-content/uploads/2020/03/MARCOMS-PROSPECTUS-2025-V.5.0-04032025_compressed.pdf",
-                 "title": "NUST Prospectus 2025 — programme course outlines",
-                 "snippet": "Official NUST prospectus listing programme course outlines",
-                 "source_tier": "selected_university", "institution": university},
-            ])
-        # For NUST, try the known official programme/prospectus documents first.
-        # Do not launch multiple metasearch queries unless both official sources
-        # fail validation; this avoids several minutes of redundant network waits.
-        if uni_key in {"nust", "nationaluniversityofsciencesandtechnology"}:
-            ranked_seed = []
-            for item in candidates:
-                host = urlparse(item["url"]).netloc.lower()
-                if self._host_is_university(host):
-                    item["source_tier"] = "selected_university"
-                    item["institution"] = university
-                    ranked_seed.append(item)
-            self._log(f"{course}: trying {len(ranked_seed)} direct official NUST curriculum source(s) before web discovery.")
-            return ranked_seed
+        for domain in domains[:8]:
+            queries.append(f'site:{domain} "{course}" syllabus')
+        candidates = self._search_results(queries[:6], max_results=6)
 
-        candidates.extend(self._search_results(queries[:2], max_results=5))
         ranked = []
+        seen = set()
         for item in candidates:
-            from urllib.parse import urlparse
-            host = urlparse(item["url"]).netloc.lower()
-            searchable = f'{host} {item["title"]} {item["snippet"]}'.lower().replace("-", " ")
-            uni_match = any(part in searchable for part in uni_parts)
-            guessed_domain_match = any(host.endswith(domain) for domain in domains)
-            if self._host_is_university(host) and (uni_match or guessed_domain_match):
-                item["source_tier"] = "selected_university"
-                item["institution"] = university
-                score = 100 + (20 if guessed_domain_match else 0)
-                score += 8 if "syllabus" in searchable or "course outline" in searchable else 0
-                score += 5 if ".pdf" in item["url"].lower() else 0
-                ranked.append((score, item))
+            url = item.get("url", "")
+            host = urlparse(url).netloc.lower().split(":")[0]
+            if not self._host_is_university(host):
+                continue
+            # Official-domain match is strongest. For university acronyms and
+            # non-obvious domains, allow an institution token in the hostname.
+            domain_match = any(host == d or host.endswith("." + d) for d in domains)
+            host_token_match = any(part in host for part in uni_parts)
+            if not (domain_match or host_token_match):
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            item["source_tier"] = "selected_university"
+            item["institution"] = university
+            item["institution_domain_match"] = bool(domain_match)
+            score = 100 + (30 if domain_match else 0)
+            searchable = f'{item.get("title", "")} {item.get("snippet", "")}'.lower()
+            score += 10 if university.lower() in searchable else 0
+            score += 8 if "syllabus" in searchable or "course outline" in searchable else 0
+            score += 5 if ".pdf" in url.lower().split("?")[0] else 0
+            ranked.append((score, item))
+
         ranked.sort(key=lambda pair: pair[0], reverse=True)
-        self._log(f"{course}: {len(ranked)} candidate(s) found for selected university.")
+        self._log(
+            f"{course}: {len(ranked)} candidate(s) found for entered university "
+            f"'{university}' (Tier 1); derived domains: {', '.join(domains[:8]) or 'none'}."
+        )
         return [item for _, item in ranked]
 
     def _search_course_outline(self, course, degree, country, university=None):
@@ -1084,17 +1113,16 @@ class BackgroundRAGPreparer:
     def run(self, country, degree, courses, university=None):
         """Retrieve curricula in priority order, avoiding unnecessary searches.
 
-        Selected-university sources are fetched and validated first. Local and
-        international search is performed only when the selected university
-        does not provide a valid source for that course.
+        The university entered by the student is always Tier 1, regardless of
+        institution name. Other local and international universities are used
+        only when that institution has no source that passes validation.
         """
         try:
             for course in courses:
                 self._log(f"--- Processing '{course}' ---")
                 accepted = False
 
-                # Tier 1: selected university. NUST uses two direct official
-                # curriculum URLs before invoking general-purpose web search.
+                # Tier 1: always prioritize the university entered by the student.
                 if university:
                     selected = self._search_university_domain(
                         course, degree, university, country
