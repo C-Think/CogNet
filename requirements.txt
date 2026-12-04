@@ -23,6 +23,3 @@ chromadb
 graphrag
 pyarrow
 PyYAML
-langchain-groq
-langchain-huggingface
-sentence-transformers

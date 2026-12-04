@@ -17,8 +17,6 @@ from PIL import Image
 
 import streamlit as st
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
@@ -39,6 +37,7 @@ from cognet_graphrag import GraphRAGManager, GraphRAGError
 
 
 # SECTION 2: API KEY & MODEL CONFIG
+API_KEY_FILE = ".api_key"
 CACHE_DIR = "./cache/"
 os.makedirs(CACHE_DIR, exist_ok=True)
 
@@ -47,44 +46,68 @@ LOGO_PATH = os.path.join(BASE_DIR, "CognetAdvisor.png")
 if not os.path.exists(LOGO_PATH):
     LOGO_PATH = None
 
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
-DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
-LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_MODEL = "gpt-6-luna"
+FALLBACK_MODEL = "gpt-3.5-turbo"
+MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
 
 
-def get_secret(name, default=None):
-    """Read deployment secrets first, then local environment variables."""
+def load_api_key():
     try:
-        value = st.secrets.get(name)
-        if value:
-            return value
+        if "OPENAI_API_KEY" in st.secrets:
+            return st.secrets["OPENAI_API_KEY"]
     except Exception:
         pass
-    return os.environ.get(name, default)
+    key = os.environ.get("OPENAI_API_KEY")
+    if key:
+        return key
+    if os.path.exists(API_KEY_FILE):
+        with open(API_KEY_FILE, "r") as f:
+            return f.read().strip()
+    return None
 
 
-def build_llm(provider: str, api_key: str):
-    """Construct the selected chat model without exposing credentials."""
-    provider = (provider or "Groq").strip().lower()
-    if not api_key:
-        raise ValueError(f"A {provider.title()} API key is required.")
-    if provider == "groq":
-        model = get_secret("GROQ_MODEL", DEFAULT_GROQ_MODEL)
-        return ChatGroq(model=model, groq_api_key=api_key, temperature=0.2), f"Groq / {model}"
-    if provider == "openai":
-        model = get_secret("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
-        return ChatOpenAI(model=model, api_key=api_key, temperature=0.2), f"OpenAI / {model}"
-    raise ValueError("Unsupported LLM provider. Choose Groq or OpenAI.")
+def save_api_key(key: str):
+    with open(API_KEY_FILE, "w") as f:
+        f.write(key.strip())
 
 
-@st.cache_resource(show_spinner="Loading local sentence-transformer embeddings...")
-def build_local_embeddings():
-    """Local embeddings avoid consuming paid OpenAI embedding credits."""
-    return HuggingFaceEmbeddings(
-        model_name=LOCAL_EMBEDDING_MODEL,
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True},
-    )
+def clear_api_key():
+    if os.path.exists(API_KEY_FILE):
+        os.remove(API_KEY_FILE)
+    if "OPENAI_API_KEY" in os.environ:
+        del os.environ["OPENAI_API_KEY"]
+
+
+def get_model_name():
+    try:
+        if "OPENAI_MODEL" in st.secrets:
+            return st.secrets["OPENAI_MODEL"]
+    except Exception:
+        pass
+    return MODEL_NAME
+
+
+def build_llm():
+    primary = get_model_name()
+    try:
+        is_reasoning_model = primary.startswith("gpt-6") or primary.startswith("o1") or primary.startswith("o3")
+        if is_reasoning_model:
+            client = ChatOpenAI(model=primary) 
+        else:
+            client = ChatOpenAI(model=primary, temperature=0.2)
+        client.invoke("ping")
+        return client, primary
+    except Exception as e:
+        try:
+            st.warning(
+                f"⚠ Model `{primary}` unavailable ({str(e)[:120]}). "
+                f"Falling back to `{FALLBACK_MODEL}`. "
+                f"Upgrade your API tier or upgrade `openai` / `langchain-openai` "
+                f"to enable `{primary}`."
+            )
+        except Exception:
+            pass
+        return ChatOpenAI(model=FALLBACK_MODEL, temperature=0.2), FALLBACK_MODEL
 
 
 def check_password() -> bool:
@@ -2968,27 +2991,24 @@ def main():
         st.markdown("*Cognitive Graph-Based Personalized Course Recommendation System using FSLSM*")
 
     with st.sidebar:
-        st.header("LLM Provider")
-        configured_provider = str(get_secret("LLM_PROVIDER", "Groq"))
-        provider_options = ["Groq", "OpenAI"]
-        default_provider_index = provider_options.index(configured_provider.title()) if configured_provider.title() in provider_options else 0
-        provider = st.selectbox(
-            "Choose language model provider", provider_options,
-            index=default_provider_index,
-            help="Groq is the default. OpenAI remains available as an alternative."
-        )
-        secret_name = "GROQ_API_KEY" if provider == "Groq" else "OPENAI_API_KEY"
-        api_key = get_secret(secret_name)
-        if api_key:
-            st.success(f"{provider} API key loaded from Secrets/environment.")
+        st.header("API Key")
+        saved = load_api_key()
+        if saved:
+            st.success("API key loaded.")
+            if st.button("Clear saved API key"):
+                clear_api_key()
+                st.rerun()
+            api_key = saved
         else:
-            api_key = st.text_input(
-                f"{provider} API Key", type="password",
-                help="For deployment, store this key in Streamlit Secrets rather than source code."
-            )
+            api_key = st.text_input("OpenAI API Key", type="password")
+            remember = st.checkbox("Remember my API key")
+            if api_key and remember:
+                save_api_key(api_key)
+                st.success("Key saved.")
         if not api_key:
-            st.warning(f"Enter your {provider} API key in the sidebar or configure it in Streamlit Secrets.")
+            st.warning("Please enter your OpenAI API key.")
             st.stop()
+        os.environ["OPENAI_API_KEY"] = api_key
 
         st.header("Student Profile")
         name = st.text_input("Name", "Student")
@@ -3017,21 +3037,9 @@ def main():
         if st.button("Start Assessment", type="primary"):
             st.session_state["start_assessment"] = True
 
-    try:
-        llm, active_model = build_llm(provider, api_key)
-    except Exception as model_error:
-        st.error(f"Could not initialize {provider}: {model_error}")
-        st.stop()
+    llm, active_model = build_llm()
     st.sidebar.caption(f"🧠 Active model: `{active_model}`")
-    try:
-        embeddings = build_local_embeddings()
-        st.sidebar.caption("Embeddings: local Sentence Transformers")
-    except Exception as embedding_error:
-        st.error(
-            "Local embedding model could not be loaded. Check that langchain-huggingface "
-            "and sentence-transformers are installed. Details: " + str(embedding_error)
-        )
-        st.stop()
+    embeddings = OpenAIEmbeddings()
 
     for k, v in [("start_assessment", False), ("answers", []),
                  ("agent", FSLSMAgent(llm)), ("profile", None),
@@ -3215,32 +3223,24 @@ def main():
                 # remain explicitly marked as inferred in the graph.
                 graph_context = {"indexed": False, "courses": {}}
                 try:
-                    # The current GraphRAG workspace uses OpenAI-compatible generation
-                    # and OpenAI embeddings. Never pass a Groq chat key as an embedding key.
-                    graph_api_key = get_secret("OPENAI_API_KEY")
-                    if not graph_api_key:
-                        st.session_state.rag_log.append(
-                            "[GraphRAG] Not indexed: this GraphRAG configuration requires "
-                            "a separate OpenAI-compatible GraphRAG key and embedding setup. "
-                            "The selected app LLM and local Chroma RAG remain available."
-                        )
-                    else:
-                        graph_manager = GraphRAGManager(
-                            BASE_DIR,
-                            api_key=graph_api_key,
-                            model_name=os.environ.get("GRAPHRAG_MODEL", "gpt-4.1-mini"),
-                            log_callback=lambda message: st.session_state.rag_log.append(
-                                f"[GraphRAG] {message}"
-                            ),
-                        )
-                        graph_manager.build_index(prep.course_documents)
-                        graph_context = graph_manager.retrieve_for_courses(
-                            courses, prep.course_documents
-                        )
-                        graph_context["indexed"] = True
-                        st.session_state.rag_log.append(
-                            "[GraphRAG] Course-specific local retrieval completed."
-                        )
+                    graph_manager = GraphRAGManager(
+                        BASE_DIR,
+                        api_key=api_key,
+                        # GraphRAG uses an API model identifier; keep it separate
+                        # from the app's UI model label, which may not be an API model.
+                        model_name=os.environ.get("GRAPHRAG_MODEL", "gpt-4.1-mini"),
+                        log_callback=lambda message: st.session_state.rag_log.append(
+                            f"[GraphRAG] {message}"
+                        ),
+                    )
+                    graph_manager.build_index(prep.course_documents)
+                    graph_context = graph_manager.retrieve_for_courses(
+                        courses, prep.course_documents
+                    )
+                    graph_context["indexed"] = True
+                    st.session_state.rag_log.append(
+                        "[GraphRAG] Course-specific local retrieval completed."
+                    )
                 except Exception as graph_error:
                     st.session_state.rag_log.append(
                         f"[GraphRAG] UNAVAILABLE: {type(graph_error).__name__}: {graph_error}"
