@@ -1,0 +1,25 @@
+# CogNet Advisor — original application + Microsoft GraphRAG
+streamlit
+numpy
+pandas
+networkx
+matplotlib
+Pillow
+requests
+beautifulsoup4
+pypdf
+ddgs
+tenacity
+python-dotenv
+scikit-learn
+dowhy
+econml
+langchain
+langchain-core
+langchain-openai
+langchain-community
+langchain-text-splitters
+chromadb
+graphrag
+pyarrow
+PyYAML
