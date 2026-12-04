@@ -46,8 +46,8 @@ LOGO_PATH = os.path.join(BASE_DIR, "CognetAdvisor.png")
 if not os.path.exists(LOGO_PATH):
     LOGO_PATH = None
 
-DEFAULT_MODEL = "gpt-6-luna"
-FALLBACK_MODEL = "gpt-3.5-turbo"
+DEFAULT_MODEL = "gpt-4.1-mini"
+FALLBACK_MODEL = None  # No silent downgrade to an unrelated/obsolete model.
 MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
 
 
@@ -88,26 +88,24 @@ def get_model_name():
 
 
 def build_llm():
+    """Build the explicitly configured OpenAI chat model without silent fallback."""
     primary = get_model_name()
+    api_key = load_api_key()
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing. Enter it in the sidebar or configure Streamlit Secrets.")
+    is_reasoning_model = str(primary).startswith(("o1", "o3", "o4"))
+    kwargs = {"model": primary, "api_key": api_key}
+    if not is_reasoning_model:
+        kwargs["temperature"] = 0.2
+    client = ChatOpenAI(**kwargs)
     try:
-        is_reasoning_model = primary.startswith("gpt-6") or primary.startswith("o1") or primary.startswith("o3")
-        if is_reasoning_model:
-            client = ChatOpenAI(model=primary) 
-        else:
-            client = ChatOpenAI(model=primary, temperature=0.2)
-        client.invoke("ping")
-        return client, primary
-    except Exception as e:
-        try:
-            st.warning(
-                f"⚠ Model `{primary}` unavailable ({str(e)[:120]}). "
-                f"Falling back to `{FALLBACK_MODEL}`. "
-                f"Upgrade your API tier or upgrade `openai` / `langchain-openai` "
-                f"to enable `{primary}`."
-            )
-        except Exception:
-            pass
-        return ChatOpenAI(model=FALLBACK_MODEL, temperature=0.2), FALLBACK_MODEL
+        client.invoke("Reply with the single word OK.")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Configured OpenAI model '{primary}' could not be initialized: {type(exc).__name__}: {exc}. "
+            "Check OPENAI_MODEL and API access; CogNet will not silently switch models."
+        ) from exc
+    return client, primary
 
 
 def check_password() -> bool:
@@ -1066,6 +1064,56 @@ class BackgroundRAGPreparer:
                     return passages
         return passages
 
+    def _discover_internal_curriculum_links(self, page_url, course, max_links=8):
+        """Find same-site course-outline/PDF links from a university landing page.
+
+        This is a bounded crawl, not a general web crawler. Links are only
+        candidates; each document must independently pass course/curriculum checks.
+        """
+        from bs4 import BeautifulSoup
+        from urllib.parse import urljoin, urlparse, urldefrag
+        try:
+            response = requests.get(page_url, timeout=12, verify=True, headers={
+                "User-Agent": "Mozilla/5.0 (compatible; CogNetAdvisor/1.0)"
+            })
+            if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "text/html").lower():
+                return []
+            soup = BeautifulSoup(response.text, "html.parser")
+            base_host = urlparse(page_url).netloc.lower()
+            course_tokens = [x for x in re.findall(r"[a-z0-9]+", course.lower()) if len(x) > 2]
+            cues = ("syllabus", "course outline", "course content", "curriculum", "scheme of study",
+                    "programme structure", "program structure", "course description", "catalog", "catalogue")
+            ranked, seen = [], set()
+            for anchor in soup.find_all("a", href=True):
+                href = urldefrag(urljoin(page_url, anchor.get("href", "")))[0]
+                parsed = urlparse(href)
+                if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != base_host:
+                    continue
+                if href in seen or href.rstrip("/") == page_url.rstrip("/"):
+                    continue
+                seen.add(href)
+                label = " ".join(anchor.get_text(" ", strip=True).split())
+                context = (label + " " + anchor.get("title", "") + " " + parsed.path).lower()
+                score = sum(5 for cue in cues if cue in context)
+                score += sum(2 for token in course_tokens if token in context)
+                path = parsed.path.lower()
+                if path.endswith(".pdf"):
+                    score += 8
+                if any(x in path for x in ("course", "syllabus", "curriculum", "academics", "program", "programme")):
+                    score += 3
+                if score > 0:
+                    ranked.append((score, {"url": href, "title": label or parsed.path,
+                                           "snippet": context[:300], "source_tier": "selected_university",
+                                           "institution": base_host, "discovered_from": page_url}))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            selected = [item for _, item in ranked[:max_links]]
+            if selected:
+                self._log(f"{course}: discovered {len(selected)} same-university internal curriculum link(s) from landing page.")
+            return selected
+        except Exception as exc:
+            self._log(f"{course}: internal curriculum-link discovery failed: {type(exc).__name__}: {exc}")
+            return []
+
     def _process_html_url(self, course, url, source_meta=None):
         scraped = self._scrape_course_page(url)
         if scraped and self._course_relevance(course, scraped) and self._has_curriculum_signals(scraped):
@@ -1086,7 +1134,19 @@ class BackgroundRAGPreparer:
                       "source_institution": self.course_documents[course]["institution"]})
             return f
         if scraped:
-            self._log(f"{course}: rejected HTML page; course relevance or curriculum evidence was insufficient.")
+            self._log(f"{course}: landing HTML page did not independently pass course/curriculum validation; checking same-site linked documents.")
+        meta = source_meta or {}
+        depth = int(meta.get("_cognet_link_depth", 0) or 0)
+        if depth < 1:
+            for linked in self._discover_internal_curriculum_links(url, course, max_links=6):
+                linked_meta = dict(linked)
+                linked_meta["_cognet_link_depth"] = depth + 1
+                linked_type = "pdf" if linked["url"].lower().split("?")[0].endswith(".pdf") else "html"
+                self._log(f"{course}: following same-university curriculum link: {linked['url'][:140]}")
+                result = self._process_url(course, linked["url"], linked_type, linked_meta)
+                if result:
+                    self._log(f"{course}: accepted linked curriculum document discovered from official university page.")
+                    return result
         return None
 
     def _process_url(self, course, url, url_type=None, source_meta=None):
@@ -1163,7 +1223,7 @@ class BackgroundRAGPreparer:
                 self._log(f"{course}: PDF download failed; trying HTML extraction.")
         return self._process_html_url(course, url, source_meta)
 
-    def run(self, country, degree, courses, university=None):
+    def run(self, country, degree, courses, university=None, university_url=None):
         """Retrieve curricula in priority order, avoiding unnecessary searches.
 
         The university entered by the student is always Tier 1, regardless of
@@ -1175,14 +1235,46 @@ class BackgroundRAGPreparer:
                 self._log(f"--- Processing '{course}' ---")
                 accepted = False
 
-                # Tier 1: always prioritize the university entered by the student.
-                if university:
-                    selected = self._search_university_domain(
+                # Tier 1: manually supplied official university URL is the most
+                # reliable seed when search-provider credits are unavailable.
+                selected = []
+                if university_url:
+                    from urllib.parse import urlparse
+                    parsed_seed = urlparse(str(university_url).strip())
+                    if parsed_seed.scheme in {"http", "https"} and parsed_seed.netloc:
+                        selected.append({
+                            "url": str(university_url).strip(),
+                            "title": f"Official university starting page: {university or parsed_seed.netloc}",
+                            "snippet": "User-supplied official university URL; linked pages will be validated individually.",
+                            "source_tier": "selected_university",
+                            "institution": university or parsed_seed.netloc,
+                        })
+                        self._log(f"{course}: using user-supplied official university URL as Tier 1 seed.")
+                    else:
+                        self._log(f"{course}: ignored invalid university URL; expected an http(s) URL.")
+
+                # Test the supplied official URL first. Do not spend search-provider
+                # credits if its internal curriculum links already provide evidence.
+                if selected:
+                    seed = selected[0]
+                    seed_url = seed["url"]
+                    seed_type = "pdf" if seed_url.lower().split("?")[0].endswith(".pdf") else "html"
+                    self._log(f"{course}: testing user-supplied official university seed: {seed_url[:120]}")
+                    seed_features = self._process_url(course, seed_url, seed_type, seed)
+                    if seed_features:
+                        self.course_features[course] = seed_features
+                        self._log(f"{course}: ACCEPTED curriculum evidence from supplied official URL or its linked document.")
+                        accepted = True
+
+                # Search-derived selected-university candidates are only requested
+                # when the supplied URL did not produce a valid curriculum source.
+                if not accepted and university:
+                    selected_candidates = self._search_university_domain(
                         course, degree, university, country
                     )
-                    for candidate in selected:
+                    for candidate in selected_candidates:
                         url = candidate["url"]
-                        url_type = "pdf" if ".pdf" in url.lower().split("?")[0] else "html"
+                        url_type = "pdf" if url.lower().split("?")[0].endswith(".pdf") else "html"
                         tier = candidate.get("source_tier", "selected_university")
                         self._log(f"{course}: testing {tier} source: {url[:120]}")
                         features = self._process_url(course, url, url_type, candidate)
@@ -1678,8 +1770,19 @@ def _extract_three_course_topics(course, evidence, profile, llm):
             ])
             raw = safe_llm_call(prompt | llm | StrOutputParser(), {})
             candidates = _parse_json_array(raw)
-        except Exception:
+        except Exception as exc:
             candidates = []
+            evidence.setdefault("topic_extraction_errors", []).append(
+                f"{type(exc).__name__}: {str(exc)[:350]}"
+            )
+    elif not passages:
+        evidence.setdefault("topic_extraction_errors", []).append(
+            "No curriculum-context source passages were available for LLM topic extraction."
+        )
+    elif llm is None:
+        evidence.setdefault("topic_extraction_errors", []).append(
+            "No LLM client was configured; only deterministic evidence-based extraction can run."
+        )
 
     cleaned_topics, seen, rejected = [], set(), []
     for item in candidates:
@@ -1975,6 +2078,10 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
 
         evidence = retrieved_courses.get(course, {})
         topics = _extract_three_course_topics(course, evidence, profile, llm)
+        for extraction_error in evidence.get("topic_extraction_errors", [])[:5]:
+            cg.add_reasoning_step(f"{course}: topic extraction diagnostic: {extraction_error}")
+        for validation_warning in evidence.get("topic_validation_warnings", [])[:5]:
+            cg.add_reasoning_step(f"{course}: topic evidence validation: {validation_warning}")
         cg.graph_rag_metadata["course_sources"][course] = {
             "source_url": evidence.get("source_url", features.get("source_url", "")),
             "source_backed": bool(evidence.get("course_specific_evidence_count", 0) or evidence.get("evidence_passages")),
@@ -3025,6 +3132,11 @@ def main():
                                         "PhD Computer Science", "BBA", "MBA", "Other"])
         semester = st.selectbox("Academic Year", list(range(2020, 2031)), index=6)
         university = st.text_input("University (optional)")
+        university_url = st.text_input(
+            "Official university website URL (optional)",
+            placeholder="https://www.example.edu"
+        )
+        st.caption("If search credits are unavailable, provide the university's official website. CogNet will follow relevant same-site course-outline and PDF links, then validate the documents.")
 
         st.header("Courses")
         course1 = st.text_input("Course 1", "Artificial Intelligence")
@@ -3202,7 +3314,7 @@ def main():
         if st.session_state.get("analysis_started", False) and st.session_state.best_course is None:
             with st.spinner("Fetching curriculum data and analyzing..."):
                 prep = BackgroundRAGPreparer(llm, embeddings)
-                prep.run(country, degree, courses, university if university else None)
+                prep.run(country, degree, courses, university if university else None, university_url if university_url else None)
                 st.session_state.rag_log = prep.log
                 cf = prep.course_features if prep.is_ready else {
                     c: {"C_vis": 0.5, "C_prac": 0.5, "C_struct": 0.5,
