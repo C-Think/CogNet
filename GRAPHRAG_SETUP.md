@@ -73,14 +73,38 @@ The uploaded previous environment example contained Neo4j credential fields. Tho
 
 The generated Python files were syntax-compiled, and both graph visualization functions were smoke-tested with a synthetic three-course example. A live GraphRAG indexing run still requires your own API key, a supported Python version, installed dependencies, and actual course documents.
 
-## Search reliability update (December 2026)
+## Google-first curriculum search (December 2026)
 
-The curriculum discovery layer now retries DDGS using explicit metasearch engines
-(Bing, Google, Brave, Mojeek, Startpage, Yahoo and DuckDuckGo), relaxes overly
-restrictive query syntax once, and attempts public Bing/Google HTML result pages
-if the metasearch layer returns no results. Search results remain discovery
-candidates only: every page/PDF must still pass university-domain, course-name,
-and curriculum-signal validation before it is stored as source-backed evidence.
+The primary discovery provider is Google Search through SerpApi. Configure
+`SERPAPI_API_KEY` in Streamlit Cloud → Manage App → Settings → Secrets, or as an
+environment variable for local development. Do not put a real key in source code,
+`.env.example`, GitHub, screenshots, or reports. The application reads the key
+from Streamlit Secrets first and then the environment.
+
+The SerpApi integration calls `https://serpapi.com/search.json` with
+`engine=google`, `gl=pk`, and `hl=en`, and parses organic result URLs, titles,
+and snippets. It makes at most two selected-university searches per course, then
+one regional and one international search only when the higher-priority tier has
+no validated source. For a three-course assessment, the upper bound is therefore
+12 successful search requests before cache hits, and often fewer. SerpApi's free
+plan is advertised as 250 searches per month; monitor usage in the SerpApi
+account dashboard.
+
+Search responses are cached locally for seven days by exact query and locale so
+Streamlit reruns and repeated assessments do not consume another search when the
+same query is reused. SerpApi also documents a one-hour provider cache for
+identical requests. If Google/SerpApi is unavailable (network error, invalid key,
+or provider error), the application uses Bing through DDGS as a secondary
+provider. A successful Google response with zero organic results is treated as a
+valid empty response and the next query/priority tier is attempted; it does not
+repeat the same query against DuckDuckGo.
+
+Search results are discovery candidates only. Every page/PDF must still pass
+university/domain, course-name, and curriculum-content validation before it is
+stored as source-backed evidence. The entered university remains Tier 1,
+followed by other universities in the same country, then international
+universities. Semantic fallback remains the last resort after those tiers have
+been attempted; it must never be labelled as verified curriculum evidence.
 
 The selected-university discovery logic is institution-agnostic. It derives
 likely academic hostnames from the university name and acronym entered by the
@@ -190,3 +214,13 @@ Evidence labels remain conservative:
 The GraphRAG index is still built from the source-backed course documents. If the
 source documents have not changed, the existing index can be reused; if curriculum
 documents change, rebuild the index so text units correspond to the new source.
+
+
+### SerpApi key safety and quota
+
+If a SerpApi key is accidentally exposed in a chat, screenshot, source file, or
+repository, revoke it and create a replacement. Only add the replacement as
+`SERPAPI_API_KEY` in Streamlit Secrets. Do not share it in chat. The local search
+cache is stored under `cache/`, which is git-ignored; it may be ephemeral on a
+cloud deployment, so provider-side caching can also help with repeated exact
+queries.

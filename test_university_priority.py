@@ -31,7 +31,7 @@ class FakePreparer:
     def _log(self, msg): self.log.append(msg)
     def _search_results(self, queries, max_results=8):
         assert any('SZABIST' in q for q in queries)
-        assert any('site:szabist.edu.pk' in q for q in queries)
+        assert any('Artificial Intelligence' in q and 'SZABIST' in q for q in queries)
         return [
             {'url':'https://www.szabist.edu.pk/courses/ai.pdf','title':'SZABIST AI course syllabus','snippet':'SZABIST BS Computer Science'},
             {'url':'https://other.edu.pk/ai.pdf','title':'SZABIST course copy','snippet':'Artificial Intelligence'},

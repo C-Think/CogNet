@@ -674,25 +674,39 @@ class BackgroundRAGPreparer:
         return sum(1 for signal in signals if signal in text) >= 2
 
     def _search_results(self, queries, max_results=8):
-        """Multi-engine search with HTML fallbacks for hosted environments.
+        """Google-first curriculum discovery through SerpApi.
 
-        DDGS' automatic backend can return an empty-result exception when its
-        preferred provider is throttled or blocked. Retry explicit engines, then
-        use public Bing/Google result HTML as a last discovery fallback. All URLs
-        are still validated and scraped before they can become curriculum evidence.
+        Search responses are cached locally to conserve the 250-search free-plan
+        allowance. DDGS/Bing are secondary providers only when SerpApi is missing
+        or unavailable; all discovered URLs still pass the existing source and
+        curriculum validation before indexing.
         """
-        from urllib.parse import urlparse, urljoin
-        from bs4 import BeautifulSoup
+        from urllib.parse import urlparse
+        from datetime import datetime, timedelta
 
         found, seen = [], set()
+        serpapi_key = None
+        try:
+            serpapi_key = st.secrets.get("SERPAPI_API_KEY")
+        except Exception:
+            pass
+        serpapi_key = serpapi_key or os.environ.get("SERPAPI_API_KEY")
+
+        cache_path = os.path.join(CACHE_DIR, "serpapi_search_cache.json")
+        try:
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                search_cache = json.load(handle)
+        except Exception:
+            search_cache = {}
 
         def add_result(url, title="", snippet=""):
             url = (url or "").strip()
             if not url.startswith(("http://", "https://")):
                 return
-            host = urlparse(url).netloc.lower()
+            host = urlparse(url).netloc.lower().split(":")[0]
             if not host or any(x in host for x in (
-                "google.com", "bing.com", "duckduckgo.com", "microsoft.com"
+                "google.com", "bing.com", "duckduckgo.com", "serpapi.com",
+                "microsoft.com"
             )):
                 return
             if url in seen:
@@ -701,89 +715,92 @@ class BackgroundRAGPreparer:
             found.append({"url": url, "title": (title or "").strip(),
                           "snippet": (snippet or "").strip()})
 
-        # First attempt the configured DDGS metasearch backend.
-        for query in queries:
-            query_results = []
-            try:
-                with DDGS(timeout=6) as ddgs:
-                    query_results = list(ddgs.text(
-                        query, max_results=max_results, region="us-en",
-                        safesearch="off", backend="auto"
-                    ) or [])
-            except Exception as exc:
-                self._log(f"DDGS auto backend failed ({query}): {type(exc).__name__}: {exc}")
+        def cache_key(query):
+            raw = json.dumps({"q": query, "engine": "google", "gl": "pk", "hl": "en"}, sort_keys=True)
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-            # Explicit engines are important on cloud hosts where one provider
-            # may be blocked or rate-limited. A single multi-backend call lets
-            # DDGS aggregate whichever engines are reachable.
-            if not query_results:
+        for query in list(dict.fromkeys(queries or [])):
+            query = str(query).strip()
+            if not query:
+                continue
+            cached = search_cache.get(cache_key(query))
+            results = None
+            if cached:
                 try:
-                    with DDGS(timeout=6) as ddgs:
-                        query_results = list(ddgs.text(
-                            query, max_results=max_results, region="us-en",
-                            safesearch="off", backend="bing,google"
-                        ) or [])
+                    created = datetime.fromisoformat(cached.get("cached_at", ""))
+                    if datetime.utcnow() - created < timedelta(days=7):
+                        results = cached.get("results", [])
+                        self._log(f"Google search cache hit: {query}")
+                except Exception:
+                    results = None
+
+            if results is None and serpapi_key:
+                try:
+                    response = requests.get(
+                        "https://serpapi.com/search.json",
+                        params={
+                            "engine": "google", "q": query, "api_key": serpapi_key,
+                            "gl": "pk", "hl": "en", "google_domain": "google.com",
+                            "num": min(max_results, 10), "output": "json",
+                        },
+                        timeout=(5, 18), verify=True,
+                        headers={"Accept": "application/json", "User-Agent": "CogNetAdvisor/1.0"},
+                    )
+                    if response.status_code == 200:
+                        payload = response.json()
+                        if payload.get("error"):
+                            raise RuntimeError(str(payload.get("error"))[:300])
+                        results = [
+                            {"url": item.get("link", ""),
+                             "title": item.get("title", ""),
+                             "snippet": item.get("snippet", "")}
+                            for item in payload.get("organic_results", [])
+                        ]
+                        search_cache[cache_key(query)] = {
+                            "cached_at": datetime.utcnow().isoformat(), "results": results
+                        }
+                        self._log(f"Google/SerpApi returned {len(results)} organic result(s) for: {query}")
+                    else:
+                        raise RuntimeError(f"SerpApi HTTP {response.status_code}: {response.text[:250]}")
                 except Exception as exc:
-                    self._log(f"DDGS multi-engine backend failed ({query}): {type(exc).__name__}: {exc}")
+                    self._log(f"Google/SerpApi failed for query '{query}': {type(exc).__name__}: {exc}")
+                    results = None
+            elif results is None and not serpapi_key:
+                self._log("SERPAPI_API_KEY is not configured; Google search provider skipped.")
 
-            # Loosen exact-phrase / site constraints once. Search snippets are
-            # discovery only; source validation remains in _process_url.
-            if not query_results:
-                relaxed = query.replace('"', '').replace("filetype:pdf", "")
-                relaxed = relaxed.replace("site:.edu.pk", "").replace("site:.edu", "")
-                relaxed = relaxed.replace("site:.ac.uk", "")
-                relaxed = " ".join(relaxed.split())
-                if relaxed and relaxed != query:
-                    try:
-                        with DDGS(timeout=6) as ddgs:
-                            query_results = list(ddgs.text(
-                                relaxed, max_results=max_results, region="us-en",
-                                safesearch="off",
-                                backend="bing,google"
-                            ) or [])
-                    except Exception as exc:
-                        self._log(f"DDGS relaxed query failed ({relaxed}): {type(exc).__name__}: {exc}")
+            # Independent fallback only after Google provider failure or missing key.
+            # A successful Google response with zero results is a valid empty result;
+            # it does not trigger redundant searches against the same query.
+            if results is None:
+                try:
+                    with DDGS(timeout=5) as ddgs:
+                        fallback = list(ddgs.text(
+                            query, max_results=max_results, region="wt-wt",
+                            safesearch="moderate", backend="bing"
+                        ) or [])
+                    results = [
+                        {"url": item.get("href") or item.get("url", ""),
+                         "title": item.get("title", ""),
+                         "snippet": item.get("body") or item.get("snippet", "")}
+                        for item in fallback
+                    ]
+                    self._log(f"Secondary Bing/DDGS returned {len(results)} result(s) for: {query}")
+                except Exception as exc:
+                    self._log(f"Secondary search provider failed for '{query}': {type(exc).__name__}: {exc}")
+                    results = []
 
-            for result in query_results:
-                add_result(result.get("href") or result.get("url"),
-                           result.get("title"),
-                           result.get("body") or result.get("snippet"))
-
-            # If DDGS providers are unavailable, try the public search result
-            # pages directly. This is deliberately a fallback, not a bypass of
-            # the university-domain and curriculum-content validation.
-            if not query_results:
-                for engine_url in ("https://www.bing.com/search",):
-                    try:
-                        response = requests.get(
-                            engine_url, params={"q": query}, timeout=6, verify=True,
-                            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-                                     "Accept": "text/html,application/xhtml+xml"}
-                        )
-                        if response.status_code != 200 or "text/html" not in response.headers.get("Content-Type", "").lower():
-                            continue
-                        soup = BeautifulSoup(response.text, "html.parser")
-                        if "bing.com" in engine_url:
-                            blocks = soup.select("li.b_algo")
-                            for block in blocks:
-                                a = block.select_one("h2 a")
-                                snippet = block.get_text(" ", strip=True)
-                                if a:
-                                    add_result(urljoin(engine_url, a.get("href", "")), a.get_text(" ", strip=True), snippet)
-                        else:
-                            for a in soup.select("a"):
-                                href = a.get("href", "")
-                                if href.startswith("https://") or href.startswith("http://"):
-                                    add_result(href, a.get_text(" ", strip=True), a.parent.get_text(" ", strip=True) if a.parent else "")
-                        if len(found) >= max_results:
-                            break
-                    except Exception as exc:
-                        self._log(f"Direct search fallback failed ({engine_url}): {type(exc).__name__}: {exc}")
-
+            for item in results:
+                add_result(item.get("url"), item.get("title"), item.get("snippet"))
             if len(found) >= max_results:
                 break
 
-        self._log(f"Search discovery returned {len(found)} unique URL candidate(s) across {len(queries)} query/queries.")
+        try:
+            with open(cache_path, "w", encoding="utf-8") as handle:
+                json.dump(search_cache, handle, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            self._log(f"Search cache could not be saved: {type(exc).__name__}: {exc}")
+
+        self._log(f"Search discovery returned {len(found)} unique URL candidate(s) across {len(queries or [])} query/queries.")
         return found
 
     def _search_university_domain(self, course, degree, university, country):
@@ -814,7 +831,7 @@ class BackgroundRAGPreparer:
         ]
         for domain in domains[:8]:
             queries.append(f'site:{domain} "{course}" syllabus')
-        candidates = self._search_results(queries[:6], max_results=6)
+        candidates = self._search_results(queries[:2], max_results=8)
 
         ranked = []
         seen = set()
@@ -861,7 +878,7 @@ class BackgroundRAGPreparer:
             f'"{course}" course outline curriculum university {country}',
         ]
         local = []
-        for item in self._search_results(local_queries[:2], max_results=5):
+        for item in self._search_results(local_queries[:1], max_results=6):
             from urllib.parse import urlparse
             host = urlparse(item["url"]).netloc.lower()
             if self._host_is_university(host) and (host.endswith(".edu.pk") or host.endswith(".ac.pk")):
@@ -876,7 +893,7 @@ class BackgroundRAGPreparer:
             f'"{course}" site:.ac.uk module syllabus course contents',
         ]
         international = []
-        for item in self._search_results(international_queries[:2], max_results=5):
+        for item in self._search_results(international_queries[:1], max_results=6):
             from urllib.parse import urlparse
             host = urlparse(item["url"]).netloc.lower()
             if self._host_is_university(host):
