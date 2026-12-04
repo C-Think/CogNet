@@ -968,47 +968,83 @@ class BackgroundRAGPreparer:
         return fd
 
     @staticmethod
-    def _build_evidence_passages(course, page_records, max_passages=24):
-        """Create page-addressable evidence passages only from pages that mention the course.
+    def _build_evidence_passages(course, page_records, max_passages=36):
+        """Build page-addressable curriculum windows without separating headings from topics.
 
-        A document being a university prospectus is not sufficient to ground a topic.
-        The page must mention the requested course and contain curriculum-like content.
+        PDF/HTML extraction often places a heading (e.g. "Course Contents") on a
+        separate line from the topic list. Sentence-level splitting used to separate
+        that heading from the topics and caused valid passages to fail validation.
+        This builder keeps paragraph context and overlapping windows together.
         """
         import re
         course_norm = re.sub(r"[^a-z0-9]+", " ", str(course).lower()).strip()
         course_tokens = [t for t in course_norm.split() if len(t) >= 3]
         passages, seen = [], set()
+        curriculum_terms = (
+            "topic", "content", "syllabus", "outline", "objective", "outcome",
+            "lecture", "week", "module", "credit", "prerequisite", "assessment",
+            "algorithm", "learning", "analysis", "network", "data", "system",
+            "model", "programming", "architecture", "communication", "unit ",
+            "course description", "course contents", "course objectives",
+            "course outcomes", "course topics", "contents of the course",
+        )
+
         for record in page_records or []:
-            page_text = str(record.get("text", "") or "").strip()
+            page_text = re.sub(r"[ \t]+", " ", str(record.get("text", "") or "")).strip()
             if not page_text:
                 continue
             normalized_page = re.sub(r"[^a-z0-9]+", " ", page_text.lower())
             exact_match = bool(course_norm and course_norm in normalized_page)
-            token_hits = sum(1 for token in course_tokens if re.search(r"\b" + re.escape(token) + r"\b", normalized_page))
+            token_hits = sum(
+                1 for token in course_tokens
+                if re.search(r"\b" + re.escape(token) + r"\b", normalized_page)
+            )
             if not exact_match and token_hits / max(1, len(course_tokens)) < 0.6:
                 continue
-            # Preserve paragraph boundaries where possible; long pages are split
-            # into overlapping-sized passages without losing the original page.
-            blocks = [re.sub(r"\s+", " ", x).strip() for x in re.split(r"\n\s*\n|(?<=[.!?])\s+(?=[A-Z0-9])", page_text) if len(x.strip()) >= 35]
-            if not blocks:
-                blocks = [re.sub(r"\s+", " ", page_text).strip()]
-            for block in blocks:
-                if len(block) > 1100:
-                    block = block[:1100]
-                # Keep text from the course-bearing page, but require curriculum
-                # vocabulary or a substantive description to avoid title-only hits.
-                curriculum_terms = ("topic", "content", "syllabus", "outline", "objective", "outcome",
-                                    "lecture", "week", "module", "credit", "prerequisite", "assessment",
-                                    "algorithm", "learning", "management", "analysis", "network", "data",
-                                    "system", "model", "programming", "architecture", "communication")
-                if len(block) < 55 or not any(term in block.lower() for term in curriculum_terms):
+
+            # Keep paragraphs intact. Merge adjacent paragraphs into overlapping
+            # windows so a heading and its subsequent bullet/topic list stay together.
+            paragraphs = [
+                re.sub(r"\s+", " ", part).strip()
+                for part in re.split(r"\n\s*\n", page_text)
+                if len(part.strip()) >= 20
+            ]
+            if not paragraphs:
+                paragraphs = [re.sub(r"\s+", " ", page_text).strip()]
+
+            windows = []
+            if len(page_text) <= 1500:
+                windows.append(page_text)
+            else:
+                for idx in range(len(paragraphs)):
+                    window = " ".join(paragraphs[idx:idx + 3]).strip()
+                    if window:
+                        windows.append(window[:1500])
+                # Also create overlapping character windows for pages with no paragraph breaks.
+                if len(paragraphs) == 1:
+                    step = 900
+                    windows.extend(page_text[pos:pos + 1200] for pos in range(0, len(page_text), step))
+
+            for window in windows:
+                if len(window) < 55:
                     continue
-                key = re.sub(r"\W+", " ", block.lower()).strip()
+                lower = window.lower()
+                has_curriculum_signal = any(term in lower for term in curriculum_terms)
+                # The page must identify the course; a nearby heading/list may provide
+                # the curriculum context even when the topic paragraph lacks the heading.
+                if not has_curriculum_signal:
+                    continue
+                key = re.sub(r"\W+", " ", window.lower()).strip()
                 if key in seen:
                     continue
                 seen.add(key)
-                passages.append({"page": record.get("page"), "text": block[:1100],
-                                 "source_kind": record.get("source_kind", "university_document")})
+                passages.append({
+                    "page": record.get("page"),
+                    "text": window[:1500],
+                    "source_kind": record.get("source_kind", "university_document"),
+                    "course_match": course,
+                    "curriculum_context": True,
+                })
                 if len(passages) >= max_passages:
                     return passages
         return passages
@@ -1445,7 +1481,10 @@ def _extract_three_course_topics(course, evidence, profile, llm):
                        "department", "degree", "programme", "program", "country", "location"}
     TOPIC_TYPES = {"topic", "concept", "skill", "learning_outcome", "learning outcome",
                    "prerequisite", "assessment", "learning_activity", "learning activity",
-                   "software_tool", "software tool"}
+                   "software_tool", "software tool", "method", "methodology", "algorithm",
+                   "technology", "protocol", "model", "technique", "framework",
+                   "data_structure", "data structure", "programming_language",
+                   "programming language", "architecture", "process"}
     CURRICULUM_CONTEXT = (
         "course contents", "course content", "contents:", "content:", "topics:",
         "topics include", "topics covered", "syllabus", "course outline",
@@ -1476,23 +1515,84 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         tokens = value.split()
         return len(tokens) >= 2 or (len(tokens) == 1 and len(tokens[0]) >= 5)
 
-    def passage_for_quote(quote):
+    def passage_for_quote(quote, topic_name=None):
+        """Return the source passage containing a verbatim quote or topic phrase."""
         q = norm(quote)
-        if len(q) < 18:
-            return None
-        for passage in passages:
-            if is_curriculum_passage(passage) and q in norm(passage.get("text", "")):
+        if len(q) >= 12:
+            for passage in passages:
+                if is_curriculum_passage(passage) and q in norm(passage.get("text", "")):
+                    return passage
+        # Some LLMs return a quote from an indexed chunk rather than the exact
+        # page-window string. In that case, locate the topic in the original
+        # source passage and construct a verbatim excerpt from that source.
+        topic_value = norm(topic_name or "")
+        if topic_value:
+            for passage in passages:
+                source_text = str(passage.get("text", "") or "")
+                source_norm = norm(source_text)
+                if not is_curriculum_passage(passage):
+                    continue
+                if f" {topic_value} " not in f" {source_norm} ":
+                    continue
+                # Return the original passage; caller derives a source substring.
                 return passage
         return None
 
-    def indexed_text_unit_match(quote):
-        q = norm(quote)
-        if len(q) < 18:
+    def source_excerpt_for_topic(passage, topic_name, proposed_quote=""):
+        source_text = str(passage.get("text", "") or "")
+        proposed_norm = norm(proposed_quote)
+        source_norm = norm(source_text)
+        if proposed_norm and proposed_norm in source_norm:
+            # Preserve exact source spelling by locating a normalized token span.
+            # If normalization changes punctuation, fall through to topic excerpt.
+            if proposed_quote in source_text:
+                return proposed_quote.strip()
+        topic_value = norm(topic_name)
+        # Locate the first original-text span whose normalized text contains the
+        # topic label, then retain a surrounding verbatim context window.
+        normalized_chars = []
+        original_positions = []
+        for match in re.finditer(r"[A-Za-z0-9]+", source_text):
+            token = match.group(0).lower()
+            for char in token:
+                normalized_chars.append(char)
+                original_positions.append((match.start(), match.end()))
+            normalized_chars.append(" ")
+            original_positions.append((match.end(), match.end()))
+        normalized_source = "".join(normalized_chars).strip()
+        target = topic_value
+        pos = normalized_source.find(target)
+        if pos >= 0 and original_positions:
+            start_pos = original_positions[pos][0]
+            end_idx = min(pos + len(target) - 1, len(original_positions) - 1)
+            end_pos = original_positions[end_idx][1]
+            left = max(0, start_pos - 150)
+            right = min(len(source_text), end_pos + 150)
+            return source_text[left:right].strip()
+        return source_text[:450].strip()
+
+    def indexed_text_unit_match(quote, topic_name=None):
+        """Match a source quote/topic to a GraphRAG chunk despite chunk boundaries."""
+        quote_tokens = set(norm(quote).split())
+        topic_tokens = set(norm(topic_name or "").split())
+        required = quote_tokens | topic_tokens
+        if len(required) < 3:
             return None
+        best, best_score = None, 0.0
         for unit in evidence.get("graph_text_units", []) or []:
-            if q in norm(unit.get("text", "")):
-                return unit
-        return None
+            unit_text = str(unit.get("text", "") or "")
+            unit_tokens = set(norm(unit_text).split())
+            if not unit_tokens:
+                continue
+            overlap = len(required & unit_tokens)
+            containment = overlap / max(1, min(len(required), len(unit_tokens)))
+            topic_present = not topic_tokens or bool(topic_tokens & unit_tokens)
+            if topic_present and containment >= 0.45 and containment > best_score:
+                best, best_score = unit, containment
+        if best:
+            best = dict(best)
+            best["topic_quote_overlap"] = round(float(best_score), 4)
+        return best
 
     topic_type_values = {x.replace(" ", "_") for x in TOPIC_TYPES}
     non_topic_type_values = {x.replace(" ", "_") for x in NON_TOPIC_TYPES}
@@ -1580,13 +1680,19 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         if key in seen or not exact_topic_in_quote(name, quote):
             rejected.append(f"topic label not explicitly present in quote: {name}")
             continue
-        passage = passage_for_quote(quote)
+        passage = passage_for_quote(quote, name)
         if passage is None:
-            rejected.append(f"quote not found in curriculum-context passage: {name}")
+            rejected.append(f"topic not found in a curriculum-context source passage: {name}")
+            continue
+        # Evidence shown to the user is always copied from the original university
+        # source passage, never from an LLM-generated paraphrase.
+        source_quote = source_excerpt_for_topic(passage, name, quote)
+        if not exact_topic_in_quote(name, source_quote):
+            rejected.append(f"topic phrase not verifiable in original source text: {name}")
             continue
 
         entity = topic_entity_match(name)
-        unit = indexed_text_unit_match(quote)
+        unit = indexed_text_unit_match(source_quote, name)
         connected = bool(entity and relationship_connects_course(entity))
         status = "GraphRAG-grounded" if entity and unit and connected else "Curriculum-grounded (source passage)"
         try:
@@ -1602,11 +1708,12 @@ def _extract_three_course_topics(course, evidence, profile, llm):
 
         cleaned_topics.append({
             "topic": name, "description": str(item.get("description", ""))[:700],
-            "evidence": quote[:500], "evidence_quote": quote[:500],
+            "evidence": source_quote[:500], "evidence_quote": source_quote[:500],
             "evidence_status": status, "source_page": page_value,
             "source_passage": str(passage.get("text", ""))[:1100],
             "matched_graph_entity": str(entity.get("title", "")) if entity else "",
             "matched_text_unit_id": str(unit.get("text_unit_id", "")) if unit else "",
+            "text_unit_overlap": float(unit.get("topic_quote_overlap", 0.0)) if unit else 0.0,
             "visual_affinity": affinity("visual_affinity"),
             "practical_affinity": affinity("practical_affinity"),
             "active_affinity": affinity("active_affinity"),

@@ -161,3 +161,32 @@ entered university has no validated source for a course, retrieval proceeds to
 other universities in the same country and then international universities.
 Fallback sources retain their actual institution/source tier and must never be
 labelled as curriculum from the student's selected university.
+
+
+## Topic-level source evidence matching (latest update)
+
+The evidence pipeline now preserves page context while creating curriculum passages.
+It no longer splits every sentence independently, because headings such as "Course
+Contents" are often separated from the topic list in PDF extraction. Adjacent
+paragraphs are joined into overlapping, page-addressable windows.
+
+GraphRAG text-unit matching uses token containment plus a Jaccard check. This is
+necessary because GraphRAG text units are chunks and are usually shorter than the
+source-page window; a complete source passage will not necessarily occur verbatim
+inside one text unit.
+
+Topic labels still must occur in the original university source passage. If the
+model's proposed quote is not an exact source substring, the application attempts
+to locate the topic phrase in the original passage and creates a verbatim excerpt
+from that source. It never uses an LLM paraphrase as the displayed source quotation.
+
+Evidence labels remain conservative:
+- `GraphRAG-grounded`: source passage + matching GraphRAG text unit + typed topic entity
+  + a retrieved relationship connecting the topic entity to the course.
+- `Curriculum-grounded (source passage)`: the source itself supports the topic, but
+  one or more GraphRAG graph-link checks are unavailable.
+- `Inferred`: no valid course-specific source passage supports the topic.
+
+The GraphRAG index is still built from the source-backed course documents. If the
+source documents have not changed, the existing index can be reused; if curriculum
+documents change, rebuild the index so text units correspond to the new source.

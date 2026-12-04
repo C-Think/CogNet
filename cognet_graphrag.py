@@ -357,33 +357,49 @@ class GraphRAGManager:
         scored.sort(reverse=True)
         return [node for _, node in scored[:5]]
 
-    def _match_graph_text_units(self, evidence_passages: List[Dict[str, Any]], limit: int = 16) -> List[Dict[str, Any]]:
-        """Find GraphRAG text units that contain the original course-specific passages."""
+    def _match_graph_text_units(self, evidence_passages: List[Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
+        """Match source passages to GraphRAG chunks using token containment.
+
+        GraphRAG chunks are commonly shorter than the source passage. Requiring the
+        complete passage to occur inside one text unit loses valid matches. We instead
+        compare normalized token sets and retain the best chunk when it substantially
+        covers the smaller of the two text segments.
+        """
         if self.text_units is None or self.text_units.empty or not evidence_passages:
             return []
         text_column = "text" if "text" in self.text_units.columns else None
         if not text_column:
             return []
+
+        def tokens(value: str) -> set:
+            return set(self._normalize(value).split())
+
         matches = []
         seen = set()
         for passage in evidence_passages:
             passage_text = str(passage.get("text", "") or "").strip()
-            passage_tokens = set(self._normalize(passage_text).split())
+            passage_tokens = tokens(passage_text)
             if len(passage_tokens) < 6:
                 continue
             best = None
             best_score = 0.0
             for _, row in self.text_units.iterrows():
                 unit_text = str(row.get(text_column, "") or "").strip()
-                unit_tokens = set(self._normalize(unit_text).split())
-                if not unit_tokens:
+                unit_tokens = tokens(unit_text)
+                if len(unit_tokens) < 5:
                     continue
-                overlap = len(passage_tokens & unit_tokens) / max(1, len(passage_tokens))
-                if overlap > best_score:
-                    best_score = overlap
-                    best = (row, unit_text)
-            if best and best_score >= 0.55:
-                row, unit_text = best
+                intersection = len(passage_tokens & unit_tokens)
+                containment = intersection / max(1, min(len(passage_tokens), len(unit_tokens)))
+                union = len(passage_tokens | unit_tokens)
+                jaccard = intersection / max(1, union)
+                # A text unit may be a chunk inside a longer passage; containment
+                # is therefore primary and Jaccard is a low-noise secondary check.
+                score = 0.8 * containment + 0.2 * jaccard
+                if containment >= 0.55 and jaccard >= 0.08 and score > best_score:
+                    best_score = score
+                    best = (row, unit_text, containment, jaccard)
+            if best:
+                row, unit_text, containment, jaccard = best
                 unit_id = str(row.get("id", "") or "")
                 identity = unit_id or hashlib.sha1(unit_text.encode("utf-8")).hexdigest()[:12]
                 if identity in seen:
@@ -391,9 +407,10 @@ class GraphRAGManager:
                 seen.add(identity)
                 matches.append({
                     "text_unit_id": unit_id,
-                    "text": unit_text[:1800],
+                    "text": unit_text[:2200],
                     "matched_page": passage.get("page"),
-                    "passage_overlap": round(float(best_score), 4),
+                    "passage_overlap": round(float(containment), 4),
+                    "jaccard": round(float(jaccard), 4),
                 })
                 if len(matches) >= limit:
                     break
