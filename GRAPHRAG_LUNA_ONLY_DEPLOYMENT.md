@@ -1,47 +1,56 @@
-# CogNet — GPT-6 Luna-only Microsoft GraphRAG deployment
+# CogNet Advisor — GPT-6 Luna-only GraphRAG deployment
 
 ## Provider policy
 
-- Microsoft GraphRAG indexing, entity/relationship extraction, community reports, and local search queries use the OpenAI-compatible GPT-6 Luna model configured by `OPENAI_API_KEY` and `OPENAI_MODEL`.
-- GraphRAG embeddings use the local Sentence Transformers adapter (`LOCAL_EMBEDDING_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`).
-- Groq remains available only to CogNet's separate reasoning layer. The GraphRAG manager is not passed a Groq key, does not write `GROQ_API_KEY` into the GraphRAG workspace, and has no Groq provider retry path.
-- If GPT-6 Luna fails, GraphRAG reports the failure and remains unavailable. It does not silently change providers or mark source-passage fallback as a GraphRAG index.
+- Microsoft GraphRAG indexing, entity extraction, relationship extraction, community reports, and GraphRAG queries use **OpenAI GPT-6 Luna only** (`gpt-6-luna`).
+- GraphRAG has **no Groq fallback**. If OpenAI billing, model access, or API execution fails, GraphRAG reports unavailable and the existing source-passage evidence fallback remains clearly labelled as non-GraphRAG evidence.
+- CogNet's separate reasoning layer may use GPT-6 Luna as primary and Groq as its fallback. That fallback is not passed into GraphRAG.
+- GraphRAG embeddings use the local `sentence-transformers/all-MiniLM-L6-v2` adapter (384 dimensions). The GraphRAG config and initialization no longer select `text-embedding-3-small` or `ada` embeddings.
 
-## Important billing prerequisite
+## Important billing note
 
-The Student 17/18 logs reported that the OpenAI API key had reached its configured spend limit. A code change cannot override an API billing/spend limit. Before expecting live indexing, ensure the OpenAI API project/key used by the deployed Streamlit app has available API spend. Do not paste the key into logs or chat.
+The supplied OpenAI Analytics screenshot showed organization spend of **$10.61 against a $5.00 December 2026 organization spend limit**, with the limit indicator locked. The billing overview also showed $0.37 credit remaining and auto-reload off. Even with correct code, GPT-6 Luna GraphRAG requests may be rejected until the organization/project spending limit and available API credits permit requests. A code change cannot override a billing restriction.
 
-## Deploy
+Before running an index, check:
 
-Replace these files in the Streamlit repository with the matching files in this package:
+1. Billing overview: available API credit.
+2. Analytics / Limits: organization and project spend limits.
+3. Usage: GPT-6 Luna input/output line items.
+
+Do not repeatedly generate reports to test indexing while billing is blocked.
+
+## Deployment files
+
+Replace the corresponding files in the Streamlit/GitHub application with the files in this package:
 
 - `app.py`
 - `cognet_graphrag.py`
 - `cognet_local_embeddings_api.py`
 - `requirements.txt`
 
-Keep existing Streamlit Secrets. `OPENAI_API_KEY` must be present and authorized for the selected model. `OPENAI_MODEL` should remain the model identifier your API endpoint actually supports (default in this package: `gpt-6-luna`). `GROQ_API_KEY` can remain configured for CogNet reasoning, but it is not read by the GraphRAG manager.
+Keep the existing application secrets, `APP_PASSWORD`, `OPENAI_API_KEY`, and `GROQ_API_KEY`. Do not paste secrets into source files or logs.
 
-Commit and push, then reboot the Streamlit app. Generate a fresh report to force a new GraphRAG attempt if the prior index is not reusable.
+Remove any obsolete `GRAPHRAG_MODEL` setting from Streamlit Secrets/environment if present. The application now locks the primary model to `gpt-6-luna` and logs when an `OPENAI_MODEL` override is ignored. No legacy `gpt-4.1-mini` GraphRAG default remains.
 
-## Expected diagnostic messages
+## Credit-protection behavior
 
-Success path:
+- A successful curriculum index is reused when the source hash is unchanged.
+- After an indexing failure, the same source hash is not automatically re-indexed for six hours. This prevents each student's report generation from repeatedly spending API credits on the same failing index.
+- To retry immediately after fixing billing/configuration, remove `graphrag_workspace/.cognet_graphrag_failure.json` from the deployed app's persistent workspace, then run one controlled test.
+- A changed curriculum source hash can trigger a fresh index.
 
-- `GraphRAG completion provider locked to openai / gpt-6-luna; embeddings: local ...`
-- `Starting Microsoft GraphRAG indexing with GPT-6 Luna (OpenAI-only; Groq disabled for GraphRAG).`
-- `Loaded GraphRAG index: N entities and M relationships.` where N > 0.
-- `GraphRAG indexing succeeded using GPT-6 Luna ...`
+## Verification log
 
-Failure path:
+A successful run should report:
 
-- An explicit `GPT-6 Luna GraphRAG indexing failed ...` diagnostic.
-- No Groq indexing or query attempt.
-- If the API reports quota/billing/spend-limit exhaustion, restore API spend availability before retrying.
+- `GraphRAG completion provider locked to openai / gpt-6-luna`
+- `GraphRAG embeddings use local model sentence-transformers/all-MiniLM-L6-v2`
+- `Starting Microsoft GraphRAG indexing with GPT-6 Luna (OpenAI-only; Groq disabled for GraphRAG)`
+- A nonzero loaded entity count and relationship count
+- A successful GPT-6 Luna GraphRAG query for a course
 
-## Validation performed here
+A generated PDF alone is not evidence that GraphRAG indexed successfully. The report must show a real nonzero entity/relationship index and successful retrieval.
 
-- Python compilation of `app.py`, `cognet_graphrag.py`, and `cognet_local_embeddings_api.py`.
-- Regression tests for the OpenAI-only provider configuration, retry `max_retries > 1`, local embeddings configuration, absence of Groq credentials in the GraphRAG workspace, fail-closed behavior when the OpenAI key is missing, and no Groq retry after an OpenAI indexing failure.
+## Validation scope
 
-A live Streamlit deployment, live GPT-6 Luna API request, and full Microsoft GraphRAG index were not run in this environment.
+The included tests validate source configuration, fail-closed provider behavior, retry settings, and the no-Groq GraphRAG policy. They do not constitute a live OpenAI API request or a deployed GraphRAG indexing test. A live test requires a valid API key, sufficient billing allowance, and a compatible GraphRAG runtime.

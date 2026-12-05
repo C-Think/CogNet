@@ -31,10 +31,22 @@ def test_openai_only_config_and_retry_validation():
         embedding = config["embedding_models"]["default_embedding_model"]
         assert embedding["api_base"] == manager.embedding_api_base
         assert embedding["api_key"] == "cognet-local-embedding"
+        assert embedding["model"] == "sentence-transformers/all-MiniLM-L6-v2"
+        assert embedding["dimensions"] == 384
         env_text = (manager.root / ".env").read_text()
         assert "OPENAI_API_KEY=openai-primary-test-key" in env_text
         assert "GROQ_API_KEY" not in env_text
         assert manager.active_provider == "openai"
+
+
+def test_non_luna_graph_model_is_rejected():
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            GraphRAGManager(tmp, api_key="test", model_name="gpt-4.1-mini")
+        except GraphRAGError as exc:
+            assert "locked to gpt-6-luna" in str(exc)
+        else:
+            raise AssertionError("Non-Luna GraphRAG model override must be rejected")
 
 
 def test_missing_openai_key_fails_closed():
@@ -50,7 +62,9 @@ def test_missing_openai_key_fails_closed():
 
 def test_app_does_not_pass_groq_to_graphrag():
     app = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
-    assert "model_name=get_model_name() or DEFAULT_MODEL" in app
+    assert "model_name=GRAPHRAG_PRIMARY_MODEL" in app
+    assert 'GRAPHRAG_PRIMARY_MODEL = "gpt-6-luna"' in app
+    assert "model_name=os.environ.get(\"GRAPHRAG_MODEL\", \"gpt-4.1-mini\")" not in app
     assert "groq_api_key=" not in app
     assert "groq_model=" not in app
 
@@ -80,9 +94,40 @@ def test_build_index_does_not_retry_with_groq():
         assert manager.active_provider == "openai"
 
 
+
+def test_failed_index_cooldown_prevents_repeat_api_calls():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager = _manager(tmp)
+        manager._ensure_workspace = lambda: None
+        def write_docs(_docs):
+            manager.root.mkdir(parents=True, exist_ok=True)
+            (manager.root / ".cognet_source_hash").write_text("same-source-hash")
+            manager.index_hash = "same-source-hash"
+            return "same-source-hash"
+        manager._write_input_documents = write_docs
+        marker = manager.root / ".cognet_graphrag_failure.json"
+        import json, time
+        marker.write_text(json.dumps({
+            "source_hash": "same-source-hash", "failed_at": time.time(),
+            "error": "previous billing failure"
+        }))
+        def should_not_call(*args, **kwargs):
+            raise AssertionError("API indexing should be blocked during failure cooldown")
+        manager._run_cli = should_not_call
+        try:
+            manager.build_index({"Course": {"text": "A sufficiently long curriculum source document for testing."}})
+        except GraphRAGError as exc:
+            assert "paused" in str(exc)
+            assert "remove .cognet_graphrag_failure.json" in str(exc)
+        else:
+            raise AssertionError("Expected failure cooldown to block repeated indexing")
+
+
 if __name__ == "__main__":
     test_openai_only_config_and_retry_validation()
+    test_non_luna_graph_model_is_rejected()
     test_missing_openai_key_fails_closed()
     test_app_does_not_pass_groq_to_graphrag()
     test_build_index_does_not_retry_with_groq()
+    test_failed_index_cooldown_prevents_repeat_api_calls()
     print("GraphRAG GPT-6 Luna-only regression checks passed.")

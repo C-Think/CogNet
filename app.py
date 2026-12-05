@@ -49,6 +49,7 @@ if not os.path.exists(LOGO_PATH):
     LOGO_PATH = None
 
 DEFAULT_MODEL = "gpt-6-luna"
+GRAPHRAG_PRIMARY_MODEL = "gpt-6-luna"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
 LOCAL_EMBEDDING_MODEL = os.environ.get(
@@ -84,12 +85,23 @@ def clear_api_key():
 
 
 def get_model_name():
-    try:
-        if "OPENAI_MODEL" in st.secrets:
-            return st.secrets["OPENAI_MODEL"]
-    except Exception:
-        pass
-    return MODEL_NAME
+    """Return the single approved CogNet primary model.
+
+    OPENAI_MODEL is intentionally not allowed to override the deployment model:
+    older deployments had a separate GraphRAG default that silently selected
+    gpt-4.1-mini. Keeping one immutable identifier prevents model drift.
+    """
+    configured = _get_secret_or_env("OPENAI_MODEL")
+    if configured and str(configured).strip() != DEFAULT_MODEL:
+        # Do not print credentials or any secret values; the model identifier is safe.
+        try:
+            st.session_state.setdefault("rag_log", []).append(
+                f"[Model Guard] Ignoring OPENAI_MODEL override '{str(configured).strip()}'; "
+                f"CogNet primary is locked to {DEFAULT_MODEL}."
+            )
+        except Exception:
+            pass
+    return DEFAULT_MODEL
 
 
 def _get_secret_or_env(name: str, default=None):
@@ -3615,7 +3627,7 @@ def main():
                         api_key=api_key,
                         # Microsoft GraphRAG is strictly GPT-6 Luna/OpenAI-only.
                         # Groq remains available only in CogNet's separate reasoning layer.
-                        model_name=get_model_name() or DEFAULT_MODEL,
+                        model_name=GRAPHRAG_PRIMARY_MODEL,
                         local_embedding_model=_get_secret_or_env(
                             "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
                         ),

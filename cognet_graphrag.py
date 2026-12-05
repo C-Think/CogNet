@@ -65,7 +65,12 @@ class GraphRAGManager:
         # GraphRAG is deliberately GPT-6 Luna / OpenAI-only. Groq remains
         # available to CogNet's separate reasoning layer, never to this index.
         self.api_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
-        self.model_name = (model_name or os.environ.get("OPENAI_MODEL", "gpt-6-luna")).strip()
+        requested_model = (model_name or "gpt-6-luna").strip()
+        if requested_model != "gpt-6-luna":
+            raise GraphRAGError(
+                "GraphRAG model override rejected. Microsoft GraphRAG is locked to gpt-6-luna."
+            )
+        self.model_name = "gpt-6-luna"
         self.active_provider = "openai"
         self.embedding_model = local_embedding_model or os.environ.get(
             "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
@@ -226,8 +231,9 @@ class GraphRAGManager:
         settings["embedding_models"] = {
             "default_embedding_model": {
                 "type": "litellm", "model_provider": "openai",
-                "model": "text-embedding-3-small", "auth_method": "api_key",
+                "model": self.embedding_model, "auth_method": "api_key",
                 "api_key": "cognet-local-embedding", "api_base": self.embedding_api_base,
+                "dimensions": 384,
             }
         }
 
@@ -277,7 +283,7 @@ class GraphRAGManager:
         if not (self.root / "settings.yaml").exists():
             self._log("Creating GraphRAG workspace template before applying GPT-6 Luna/local providers.")
             self._run_cli(["init", "--root", str(self.root), "--model", self.model_name,
-                           "--embedding", "text-embedding-3-small"], timeout=300)
+                           "--embedding", self.embedding_model], timeout=300)
         self._write_provider_settings()
 
         gitignore = self.root / ".gitignore"
@@ -315,7 +321,7 @@ class GraphRAGManager:
                 "graphrag_provider": "openai-only",
                 "graphrag_primary_model": self.model_name,
                 "graphrag_embedding_model": self.embedding_model,
-                "cognet_graphrag_provider_config_version": 4,
+                "cognet_graphrag_provider_config_version": 5,
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -429,6 +435,7 @@ class GraphRAGManager:
 
         manifest_path = self.root / ".cognet_source_hash"
         current_hash = manifest_path.read_text(encoding="utf-8").strip()
+        failure_path = self.root / ".cognet_graphrag_failure.json"
         expected = [self.output_dir / "entities.parquet", self.output_dir / "relationships.parquet"]
         if all(p.exists() for p in expected):
             try:
@@ -439,6 +446,29 @@ class GraphRAGManager:
                 self._log(f"Existing GraphRAG index failed validation; rebuilding: {exc}")
                 shutil.rmtree(self.output_dir, ignore_errors=True)
 
+        # Avoid repeatedly spending API credits on the same failed curriculum
+        # corpus every time a student report is generated. A new corpus hash
+        # bypasses this guard; an operator can also remove the marker manually.
+        if failure_path.exists():
+            try:
+                failure = json.loads(failure_path.read_text(encoding="utf-8"))
+                failed_hash = str(failure.get("source_hash", ""))
+                failed_at = float(failure.get("failed_at", 0) or 0)
+                cooldown_seconds = 6 * 60 * 60
+                if failed_hash == current_hash and time.time() - failed_at < cooldown_seconds:
+                    remaining = max(1, int(cooldown_seconds - (time.time() - failed_at)))
+                    raise GraphRAGError(
+                        "GraphRAG indexing was recently unsuccessful for this unchanged curriculum. "
+                        f"Automatic re-indexing is paused for {remaining // 60} more minute(s) to protect API credits. "
+                        f"After correcting the cause, remove {failure_path.name} from graphrag_workspace to retry immediately. "
+                        f"Previous error: {str(failure.get('error', 'not recorded'))[:500]}"
+                    )
+            except GraphRAGError:
+                raise
+            except Exception:
+                # A malformed marker must not permanently block indexing.
+                pass
+
         self._write_provider_settings()
         self._log("Starting Microsoft GraphRAG indexing with GPT-6 Luna (OpenAI-only; Groq disabled for GraphRAG).")
         shutil.rmtree(self.output_dir, ignore_errors=True)
@@ -446,11 +476,21 @@ class GraphRAGManager:
             self._run_cli(["index", "--root", str(self.root)], timeout=7200)
             self._load_index_tables()
             manifest_path.write_text(current_hash, encoding="utf-8")
+            failure_path.unlink(missing_ok=True)
             self._log(f"GraphRAG indexing succeeded using GPT-6 Luna ({self.model_name}).")
             return True
         except Exception as exc:
             shutil.rmtree(self.output_dir, ignore_errors=True)
             message = f"GPT-6 Luna GraphRAG indexing failed: {type(exc).__name__}: {exc}"
+            try:
+                failure_path.write_text(json.dumps({
+                    "source_hash": current_hash,
+                    "failed_at": time.time(),
+                    "error": message[:2000],
+                    "model": self.model_name,
+                }, indent=2), encoding="utf-8")
+            except Exception:
+                pass
             self._log(message)
             if any(token in str(exc).lower() for token in ("spend limit", "billing", "insufficient_quota", "quota")):
                 raise GraphRAGError(message + "\nOpenAI API billing/spend limit must be resolved before GraphRAG can index. No Groq fallback was attempted.") from exc
