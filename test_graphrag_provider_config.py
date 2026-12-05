@@ -1,14 +1,13 @@
-"""Regression tests for GPT-6 Luna primary, Groq fallback, and local embeddings."""
+"""Regression tests: Microsoft GraphRAG must use GPT-6 Luna only."""
 import tempfile
 from pathlib import Path
 import yaml
-from cognet_graphrag import GraphRAGManager
+from cognet_graphrag import GraphRAGManager, GraphRAGError
 
 
-def _manager(tmp):
+def _manager(tmp, key="openai-primary-test-key"):
     manager = GraphRAGManager(
-        tmp, api_key="openai-primary-test-key", model_name="gpt-6-luna",
-        groq_api_key="groq-fallback-test-key", groq_model="openai/gpt-oss-120b",
+        tmp, api_key=key, model_name="gpt-6-luna",
         local_embedding_model="sentence-transformers/all-MiniLM-L6-v2",
     )
     manager.root.mkdir(parents=True)
@@ -19,10 +18,10 @@ def _manager(tmp):
     return manager
 
 
-def test_gpt6_primary_config():
+def test_openai_only_config_and_retry_validation():
     with tempfile.TemporaryDirectory() as tmp:
         manager = _manager(tmp)
-        manager._write_provider_settings("openai")
+        manager._write_provider_settings()
         config = yaml.safe_load((manager.root / "settings.yaml").read_text())
         completion = config["completion_models"]["default_completion_model"]
         assert completion["model_provider"] == "openai"
@@ -34,59 +33,56 @@ def test_gpt6_primary_config():
         assert embedding["api_key"] == "cognet-local-embedding"
         env_text = (manager.root / ".env").read_text()
         assert "OPENAI_API_KEY=openai-primary-test-key" in env_text
-        assert "GROQ_API_KEY=groq-fallback-test-key" in env_text
+        assert "GROQ_API_KEY" not in env_text
+        assert manager.active_provider == "openai"
 
 
-def test_groq_fallback_config():
+def test_missing_openai_key_fails_closed():
     with tempfile.TemporaryDirectory() as tmp:
-        manager = _manager(tmp)
-        manager._write_provider_settings("groq")
-        config = yaml.safe_load((manager.root / "settings.yaml").read_text())
-        completion = config["completion_models"]["default_completion_model"]
-        assert completion["model_provider"] == "groq"
-        assert completion["model"] == "openai/gpt-oss-120b"
-        assert completion["api_key"] == "${GROQ_API_KEY}"
-        assert completion["retry"]["max_retries"] > 1
-        assert completion["call_args"]["temperature"] == 0.0
-        assert completion["call_args"]["reasoning_effort"] == "low"
+        manager = _manager(tmp, key="")
+        try:
+            manager._write_provider_settings()
+        except GraphRAGError as exc:
+            assert "OPENAI_API_KEY is required" in str(exc)
+        else:
+            raise AssertionError("GraphRAG must not switch to Groq when OpenAI key is absent")
 
 
-def test_app_passes_gpt6_as_graphrag_primary():
+def test_app_does_not_pass_groq_to_graphrag():
     app = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
-    assert 'model_name=get_model_name() or DEFAULT_MODEL' in app
-    assert 'model_name=_get_secret_or_env("GROQ_MODEL", DEFAULT_GROQ_MODEL)' not in app
+    assert "model_name=get_model_name() or DEFAULT_MODEL" in app
+    assert "groq_api_key=" not in app
+    assert "groq_model=" not in app
 
 
-
-
-def test_build_index_retries_groq_after_primary_failure():
-    from unittest.mock import patch
-    from cognet_graphrag import GraphRAGError
+def test_build_index_does_not_retry_with_groq():
     with tempfile.TemporaryDirectory() as tmp:
         manager = _manager(tmp)
         manager._ensure_workspace = lambda: None
-        manager._write_input_documents = lambda docs: (manager.root / '.cognet_source_hash').write_text('test-hash') or 'test-hash'
-        calls = {'count': 0}
-        def fake_cli(args, timeout=3600):
-            calls['count'] += 1
-            if calls['count'] == 1:
-                raise GraphRAGError('simulated OpenAI quota exhaustion')
-            return 'index complete'
-        def fake_load():
-            manager.indexed = True
-            manager.entities = __import__('pandas').DataFrame([{'title':'Course'}])
-            manager.relationships = __import__('pandas').DataFrame([])
-        manager._run_cli = fake_cli
-        manager._load_index_tables = fake_load
-        with patch.object(manager, '_write_provider_settings', wraps=manager._write_provider_settings) as settings_writer:
-            assert manager.build_index({'Course': {'text': 'A sufficiently long curriculum source document for testing.'}})
-            assert [c.args[0] for c in settings_writer.call_args_list] == ['openai', 'groq']
-        assert manager.active_provider == 'groq'
-        assert calls['count'] == 2
+        def write_docs(_docs):
+            (manager.root / ".cognet_source_hash").write_text("test-hash")
+            manager.index_hash = "test-hash"
+            return "test-hash"
+        manager._write_input_documents = write_docs
+        calls = {"count": 0}
+        def fail_cli(args, timeout=3600):
+            calls["count"] += 1
+            raise GraphRAGError("simulated OpenAI quota exhaustion")
+        manager._run_cli = fail_cli
+        try:
+            manager.build_index({"Course": {"text": "A sufficiently long curriculum source document for testing."}})
+        except GraphRAGError as exc:
+            assert "No Groq fallback was attempted" in str(exc)
+            assert "billing/spend limit" in str(exc)
+        else:
+            raise AssertionError("Expected explicit OpenAI-only indexing failure")
+        assert calls["count"] == 1
+        assert manager.active_provider == "openai"
+
 
 if __name__ == "__main__":
-    test_gpt6_primary_config()
-    test_groq_fallback_config()
-    test_app_passes_gpt6_as_graphrag_primary()
-    test_build_index_retries_groq_after_primary_failure()
-    print("GraphRAG GPT-6 primary / Groq fallback checks passed.")
+    test_openai_only_config_and_retry_validation()
+    test_missing_openai_key_fails_closed()
+    test_app_does_not_pass_groq_to_graphrag()
+    test_build_index_does_not_retry_with_groq()
+    print("GraphRAG GPT-6 Luna-only regression checks passed.")
