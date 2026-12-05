@@ -193,9 +193,6 @@ class GraphRAGManager:
             normalized_docs[str(course)] = {
                 "text": content,
                 "source_url": source_url,
-                "source_tier": str(item.get("source_tier", "unclassified_university_source")) if isinstance(item, dict) else "unclassified_university_source",
-                "institution": str(item.get("institution", "Unknown institution")) if isinstance(item, dict) else "Unknown institution",
-                "source_title": str(item.get("source_title", "")) if isinstance(item, dict) else "",
             }
 
         if not normalized_docs:
@@ -233,9 +230,6 @@ class GraphRAGManager:
             content = (
                 f"Course: {course}\n"
                 f"Source URL: {item['source_url'] or 'Not provided'}\n"
-                f"Source priority tier: {item.get('source_tier', 'unclassified_university_source')}\n"
-                f"Institution: {item.get('institution', 'Unknown institution')}\n"
-                f"Source title: {item.get('source_title', '')}\n"
                 f"Document type: university curriculum / course outline\n\n"
                 f"{item['text']}\n"
             )
@@ -357,65 +351,6 @@ class GraphRAGManager:
         scored.sort(reverse=True)
         return [node for _, node in scored[:5]]
 
-    def _match_graph_text_units(self, evidence_passages: List[Dict[str, Any]], limit: int = 24) -> List[Dict[str, Any]]:
-        """Match source passages to GraphRAG chunks using token containment.
-
-        GraphRAG chunks are commonly shorter than the source passage. Requiring the
-        complete passage to occur inside one text unit loses valid matches. We instead
-        compare normalized token sets and retain the best chunk when it substantially
-        covers the smaller of the two text segments.
-        """
-        if self.text_units is None or self.text_units.empty or not evidence_passages:
-            return []
-        text_column = "text" if "text" in self.text_units.columns else None
-        if not text_column:
-            return []
-
-        def tokens(value: str) -> set:
-            return set(self._normalize(value).split())
-
-        matches = []
-        seen = set()
-        for passage in evidence_passages:
-            passage_text = str(passage.get("text", "") or "").strip()
-            passage_tokens = tokens(passage_text)
-            if len(passage_tokens) < 6:
-                continue
-            best = None
-            best_score = 0.0
-            for _, row in self.text_units.iterrows():
-                unit_text = str(row.get(text_column, "") or "").strip()
-                unit_tokens = tokens(unit_text)
-                if len(unit_tokens) < 5:
-                    continue
-                intersection = len(passage_tokens & unit_tokens)
-                containment = intersection / max(1, min(len(passage_tokens), len(unit_tokens)))
-                union = len(passage_tokens | unit_tokens)
-                jaccard = intersection / max(1, union)
-                # A text unit may be a chunk inside a longer passage; containment
-                # is therefore primary and Jaccard is a low-noise secondary check.
-                score = 0.8 * containment + 0.2 * jaccard
-                if containment >= 0.55 and jaccard >= 0.08 and score > best_score:
-                    best_score = score
-                    best = (row, unit_text, containment, jaccard)
-            if best:
-                row, unit_text, containment, jaccard = best
-                unit_id = str(row.get("id", "") or "")
-                identity = unit_id or hashlib.sha1(unit_text.encode("utf-8")).hexdigest()[:12]
-                if identity in seen:
-                    continue
-                seen.add(identity)
-                matches.append({
-                    "text_unit_id": unit_id,
-                    "text": unit_text[:2200],
-                    "matched_page": passage.get("page"),
-                    "passage_overlap": round(float(containment), 4),
-                    "jaccard": round(float(jaccard), 4),
-                })
-                if len(matches) >= limit:
-                    break
-        return matches
-
     def retrieve_for_courses(
         self,
         courses: List[str],
@@ -430,9 +365,6 @@ class GraphRAGManager:
                 source_map[str(course)] = {
                     "text": str(item.get("text", "") or ""),
                     "source_url": str(item.get("source_url", "") or ""),
-                    "evidence_passages": list(item.get("evidence_passages", []) or []),
-                    "institution": str(item.get("institution", "") or ""),
-                    "source_title": str(item.get("source_title", "") or ""),
                 }
             else:
                 source_map[str(course)] = {"text": str(item or ""), "source_url": ""}
@@ -476,12 +408,7 @@ class GraphRAGManager:
                 reverse=True,
             )
 
-            source = source_map.get(str(course), {"text": "", "source_url": "", "evidence_passages": []})
-            graph_text_units = self._match_graph_text_units(source.get("evidence_passages", []) or [])
-            self._log(
-                f"{course}: {len(source.get('evidence_passages', []) or [])} course-specific source passage(s); "
-                f"{len(graph_text_units)} matching indexed GraphRAG text unit(s)."
-            )
+            source = source_map.get(str(course), {"text": "", "source_url": ""})
             results[str(course)] = {
                 "course": str(course),
                 "local_answer": local_answer,
@@ -489,15 +416,9 @@ class GraphRAGManager:
                 "graph_entities": node_records[:18],
                 "graph_relationships": selected_edges[:24],
                 "curriculum_excerpt": source["text"][:7000],
-                "evidence_passages": source.get("evidence_passages", [])[:24],
-                "graph_text_units": graph_text_units,
                 "source_url": source["source_url"],
-                "institution": source.get("institution", ""),
-                "source_title": source.get("source_title", ""),
-                "source_backed": len(source["text"].strip()) >= 80 and bool(source.get("evidence_passages")),
-                "source_document_available": len(source["text"].strip()) >= 80,
-                "course_specific_evidence_count": len(source.get("evidence_passages", []) or []),
-                "retrieval_engine": "Microsoft GraphRAG local search + indexed graph neighborhood + quote-validated source passages",
+                "source_backed": len(source["text"].strip()) >= 80,
+                "retrieval_engine": "Microsoft GraphRAG local search + indexed graph neighborhood",
             }
 
         self.course_retrieval = results

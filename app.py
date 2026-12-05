@@ -999,7 +999,7 @@ class BackgroundRAGPreparer:
         ]
         for domain in domains[:8]:
             queries.append(f'site:{domain} "{course}" syllabus')
-        candidates = self._search_results(queries[:2], max_results=8)
+        candidates = self._search_results(queries, max_results=12)
 
         ranked = []
         seen = set()
@@ -1165,6 +1165,24 @@ class BackgroundRAGPreparer:
         course_norm = re.sub(r"[^a-z0-9]+", " ", str(course).lower()).strip()
         course_tokens = [t for t in course_norm.split() if len(t) >= 3]
         passages, seen = [], set()
+        # Identify pages that explicitly anchor this document to the requested
+        # course, then retain nearby curriculum pages where topic lists often
+        # continue without repeating the course title in the header.
+        normalized_pages = [
+            re.sub(r"[^a-z0-9]+", " ", str(record.get("text", "") or "").lower())
+            for record in (page_records or [])
+        ]
+        anchor_pages = set()
+        for page_idx, normalized_page in enumerate(normalized_pages):
+            exact = bool(course_norm and course_norm in normalized_page)
+            hits = sum(1 for token in course_tokens
+                       if re.search(r"\b" + re.escape(token) + r"\b", normalized_page))
+            if exact or (course_tokens and hits / max(1, len(course_tokens)) >= 0.6):
+                anchor_pages.add(page_idx)
+        eligible_pages = set()
+        for anchor_idx in anchor_pages:
+            eligible_pages.update(range(max(0, anchor_idx - 2), min(len(page_records), anchor_idx + 3)))
+
         curriculum_terms = (
             "topic", "content", "syllabus", "outline", "objective", "outcome",
             "lecture", "week", "module", "credit", "prerequisite", "assessment",
@@ -1174,7 +1192,9 @@ class BackgroundRAGPreparer:
             "course outcomes", "course topics", "contents of the course",
         )
 
-        for record in page_records or []:
+        for record_index, record in enumerate(page_records or []):
+            if eligible_pages and record_index not in eligible_pages:
+                continue
             page_text = re.sub(r"[ \t]+", " ", str(record.get("text", "") or "")).strip()
             if not page_text:
                 continue
@@ -1184,7 +1204,10 @@ class BackgroundRAGPreparer:
                 1 for token in course_tokens
                 if re.search(r"\b" + re.escape(token) + r"\b", normalized_page)
             )
-            if not exact_match and token_hits / max(1, len(course_tokens)) < 0.6:
+            # Do not require the course name on every page: eligible pages are
+            # within two pages of a page that explicitly identifies this course.
+            # If no course anchor exists anywhere, no evidence passages are emitted.
+            if not eligible_pages:
                 continue
 
             # Keep paragraphs intact. Merge adjacent paragraphs into overlapping
@@ -1800,17 +1823,15 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         # document heading contains the word "course" or "contents".
         if any(marker in lower for marker in NON_CURRICULUM_NOISE):
             return False
-        # Require an explicit course-specific anchor in the same source passage.
-        # This prevents a topic from another programme/course being attributed
-        # to the currently analysed course merely because it shares a PDF.
-        course_aliases = {course_norm}
-        course_aliases.add(course_norm.replace(" ", ""))
-        course_aliases.update({
-            course_norm.replace(" artificial intelligence", " ai").strip(),
-            course_norm.replace(" computer networks", " networks").strip(),
-        })
-        compact = norm(raw)
-        return any(alias and alias in compact for alias in course_aliases)
+        # The containing PDF/HTML document has already passed course-level
+        # relevance validation in BackgroundRAGPreparer._process_url. A syllabus
+        # commonly prints the course title once, then places its weekly topics on
+        # subsequent pages. Requiring the title in every individual page-window
+        # caused valid topics to be discarded. Keep the page-level curriculum
+        # heading + verbatim topic requirement, while rejecting profile/contact
+        # noise above. The builder also records course_match for auditability.
+        declared_course = norm(passage.get("course_match", ""))
+        return bool(declared_course == course_norm or passage.get("curriculum_context", False))
 
     def exact_topic_in_quote(topic, quote):
         value = norm(topic)
@@ -1935,6 +1956,10 @@ def _extract_three_course_topics(course, evidence, profile, llm):
     # Treat retrieved curriculum text as untrusted data. Screen it before it is
     # embedded in an instruction-bearing LLM prompt.
     passages = prompt_guard_filter_passages(passages, evidence)
+    if passages:
+        evidence.setdefault("topic_extraction_diagnostics", []).append(
+            f"Using {len(passages)} curriculum-context passage(s) from a document already validated for {course}; topic labels still require exact source-text matches."
+        )
 
     evidence_payload = {
         "course": course,
@@ -2284,6 +2309,8 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
         topics = _extract_three_course_topics(course, evidence, profile, llm)
         for extraction_error in evidence.get("topic_extraction_errors", [])[:5]:
             cg.add_reasoning_step(f"{course}: topic extraction diagnostic: {extraction_error}")
+        for diagnostic in evidence.get("topic_extraction_diagnostics", [])[:3]:
+            cg.add_reasoning_step(f"{course}: evidence retrieval diagnostic: {diagnostic}")
         for guard_rejection in evidence.get("prompt_guard_rejections", [])[:5]:
             cg.add_reasoning_step(f"{course}: Prompt Guard security rejection: {guard_rejection}")
         for guard_warning in evidence.get("prompt_guard_warnings", [])[:5]:
