@@ -26,3 +26,8 @@ PyYAML
 langchain-groq
 langchain-huggingface
 sentence-transformers
+fastapi
+uvicorn
+litellm
+
+certifi

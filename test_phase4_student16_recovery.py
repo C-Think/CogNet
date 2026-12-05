@@ -14,8 +14,11 @@ assert '"retrieval_mode": "source_passage_fallback"' in APP
 assert 'Curriculum-grounded (source passage)' in APP
 
 # The same configured primary model is used for GraphRAG rather than silently selecting GPT-4.1-mini.
-assert 'model_name=os.environ.get("GRAPHRAG_MODEL", get_model_name() or DEFAULT_MODEL)' in APP
-assert 'model_name: str = "gpt-6-luna"' in GR
+assert 'groq_api_key=_get_secret_or_env("GROQ_API_KEY", "")' in APP
+assert 'local_embedding_model=_get_secret_or_env(' in APP
+assert 'self.groq_api_key' in GR
+assert 'self.embedding_api_base' in GR
+assert 'sentence-transformers/all-MiniLM-L6-v2' in GR
 
 # Security classifier and strict evidence checks remain present.
 assert 'prompt_guard_filter_passages(passages, evidence)' in APP

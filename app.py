@@ -3613,9 +3613,14 @@ def main():
                     graph_manager = GraphRAGManager(
                         BASE_DIR,
                         api_key=api_key,
-                        # GraphRAG uses an API model identifier; keep it separate
-                        # from the app's UI model label, which may not be an API model.
-                        model_name=os.environ.get("GRAPHRAG_MODEL", get_model_name() or DEFAULT_MODEL),
+                        # GraphRAG follows the same provider priority as CogNet:
+                        # GPT-6 Luna primary, Groq only as automatic fallback.
+                        model_name=get_model_name() or DEFAULT_MODEL,
+                        groq_api_key=_get_secret_or_env("GROQ_API_KEY", ""),
+                        groq_model=_get_secret_or_env("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+                        local_embedding_model=_get_secret_or_env(
+                            "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+                        ),
                         log_callback=lambda message: st.session_state.rag_log.append(
                             f"[GraphRAG] {message}"
                         ),

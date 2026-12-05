@@ -15,6 +15,10 @@ import re
 import shutil
 import subprocess
 import sys
+import socket
+import time
+import urllib.request
+import urllib.error
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -52,16 +56,26 @@ class GraphRAGManager:
         model_name: str = "gpt-6-luna",
         embedding_model: Optional[str] = None,
         log_callback=None,
+        groq_api_key: Optional[str] = None,
+        groq_model: Optional[str] = None,
+        local_embedding_model: Optional[str] = None,
     ):
         self.base_dir = Path(base_dir).resolve()
         self.root = self.base_dir / "graphrag_workspace"
         self.input_dir = self.root / "input"
         self.output_dir = self.root / "output"
-        self.api_key = (api_key or "").strip()
-        self.model_name = (model_name or "gpt-6-luna").strip()
-        self.embedding_model = embedding_model or os.environ.get(
-            "GRAPHRAG_EMBEDDING_MODEL", "text-embedding-3-small"
+        # GPT-6 Luna is the primary completion model for GraphRAG as well as
+        # the main CogNet application. Groq is used only for a controlled
+        # indexing/query fallback when the primary provider fails.
+        self.api_key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
+        self.groq_api_key = (groq_api_key or os.environ.get("GROQ_API_KEY", "")).strip()
+        self.groq_model = (groq_model or os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")).strip()
+        self.model_name = (model_name or os.environ.get("OPENAI_MODEL", "gpt-6-luna")).strip()
+        self.active_provider = "openai"
+        self.embedding_model = local_embedding_model or os.environ.get(
+            "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
         )
+        self.embedding_api_base: Optional[str] = None
         self.log_callback = log_callback
         self.logs: List[str] = []
         self.graph = nx.Graph()
@@ -97,7 +111,13 @@ class GraphRAGManager:
 
     def _run_cli(self, args: List[str], timeout: int = 3600) -> str:
         env = os.environ.copy()
-        env["GRAPHRAG_API_KEY"] = self.api_key
+        env.pop("GRAPHRAG_API_KEY", None)
+        if self.api_key:
+            env["OPENAI_API_KEY"] = self.api_key
+        if self.groq_api_key:
+            env["GROQ_API_KEY"] = self.groq_api_key
+        if self.embedding_api_base:
+            env["COGNET_LOCAL_EMBEDDING_API_BASE"] = self.embedding_api_base
         command = [self._cli(), *args]
         self._log("Running GraphRAG command: " + " ".join(command[:3]) + " ...")
         try:
@@ -124,60 +144,184 @@ class GraphRAGManager:
             self._log(output[-1800:])
         return output
 
+    def _start_local_embedding_server(self) -> str:
+        """Start a localhost OpenAI-compatible embeddings endpoint for GraphRAG CLI.
+
+        GraphRAG's CLI cannot directly consume CogNet's in-process LangChain
+        embedding object. This adapter exposes the same local Sentence
+        Transformers model through the OpenAI embeddings HTTP contract.
+        """
+        server_script = self.base_dir / "cognet_local_embeddings_api.py"
+        if not server_script.exists():
+            raise GraphRAGError(
+                "Local GraphRAG embedding adapter is missing: " + str(server_script)
+            )
+        # Reuse an already-running adapter if Streamlit reruns the script.
+        configured_port = int(os.environ.get("COGNET_EMBEDDING_PORT", "8765"))
+        ports = [configured_port] + [p for p in range(configured_port + 1, configured_port + 6)]
+        selected = None
+        for port in ports:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                    if payload.get("status") == "ok":
+                        selected = port
+                        break
+            except Exception:
+                pass
+        if selected is None:
+            for port in ports:
+                sock = socket.socket()
+                try:
+                    sock.bind(("127.0.0.1", port))
+                    selected = port
+                    sock.close()
+                    break
+                except OSError:
+                    sock.close()
+            if selected is None:
+                raise GraphRAGError("Could not find a free localhost port for local embeddings.")
+            log_path = self.root / "local_embeddings_server.log"
+            with open(log_path, "a", encoding="utf-8") as log_handle:
+                subprocess.Popen(
+                    [sys.executable, str(server_script), "--host", "127.0.0.1", "--port", str(selected),
+                     "--model", self.embedding_model],
+                    cwd=str(self.base_dir), stdout=log_handle, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, close_fds=True,
+                )
+            deadline = time.time() + 180
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{selected}/health", timeout=2) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                        if payload.get("status") == "ok":
+                            break
+                except Exception:
+                    time.sleep(1)
+            else:
+                tail = ""
+                try:
+                    tail = log_path.read_text(encoding="utf-8")[-1800:]
+                except Exception:
+                    pass
+                raise GraphRAGError("Local embedding adapter did not start. " + tail)
+        self.embedding_api_base = f"http://127.0.0.1:{selected}/v1"
+        self._log(f"GraphRAG embeddings use local model {self.embedding_model} at localhost:{selected}.")
+        return self.embedding_api_base
+
+    def _write_provider_settings(self, provider: str = "openai") -> None:
+        """Write one explicit GraphRAG completion provider and local embeddings.
+
+        GraphRAG's CLI uses one completion model per index run. We therefore
+        implement provider fallback at the index-run boundary: GPT-6 Luna is
+        attempted first; if it fails, the same corpus is retried with Groq.
+        """
+        try:
+            import yaml
+        except ImportError as exc:
+            raise GraphRAGError("PyYAML is required to configure GraphRAG.") from exc
+        settings_path = self.root / "settings.yaml"
+        settings = yaml.safe_load(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
+        settings = settings or {}
+
+        if provider == "openai":
+            if not self.api_key:
+                raise GraphRAGError("OPENAI_API_KEY is required for the GPT-6 Luna primary GraphRAG attempt.")
+            completion = {
+                "type": "litellm",
+                "model_provider": "openai",
+                "model": self.model_name,
+                "auth_method": "api_key",
+                "api_key": "${OPENAI_API_KEY}",
+                "retry": {"type": "exponential_backoff", "max_retries": 1, "base_delay": 2.0},
+            }
+            self.active_provider = "openai"
+            active_model = self.model_name
+        elif provider == "groq":
+            if not self.groq_api_key:
+                raise GraphRAGError("GROQ_API_KEY is required for the GraphRAG fallback attempt.")
+            completion = {
+                "type": "litellm",
+                "model_provider": "groq",
+                "model": self.groq_model,
+                "auth_method": "api_key",
+                "api_key": "${GROQ_API_KEY}",
+                "retry": {"type": "exponential_backoff", "max_retries": 3, "base_delay": 2.0},
+            }
+            self.active_provider = "groq"
+            active_model = self.groq_model
+        else:
+            raise GraphRAGError(f"Unsupported GraphRAG completion provider: {provider}")
+
+        settings["completion_models"] = {"default_completion_model": completion}
+        settings["embedding_models"] = {
+            "default_embedding_model": {
+                "type": "litellm",
+                "model_provider": "openai",
+                "model": "text-embedding-3-small",
+                "auth_method": "api_key",
+                "api_key": "cognet-local-embedding",
+                "api_base": self.embedding_api_base,
+            }
+        }
+
+        def update_refs(node):
+            if isinstance(node, dict):
+                for key, value in list(node.items()):
+                    if key == "completion_model_id":
+                        node[key] = "default_completion_model"
+                    elif key == "embedding_model_id":
+                        node[key] = "default_embedding_model"
+                    else:
+                        update_refs(value)
+            elif isinstance(node, list):
+                for value in node:
+                    update_refs(value)
+        update_refs(settings)
+        settings.setdefault("extract_graph", {})["entity_types"] = EDUCATION_ENTITY_TYPES
+        settings["extract_graph"].setdefault("max_gleanings", 1)
+        settings.setdefault("snapshots", {})["graphml"] = True
+        settings_path.write_text(yaml.safe_dump(settings, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+        # GraphRAG loads credentials from this workspace .env. Keep both keys
+        # available so the selected provider can be switched without re-init.
+        env_lines = []
+        if self.api_key:
+            env_lines.append(f"OPENAI_API_KEY={self.api_key}")
+        if self.groq_api_key:
+            env_lines.append(f"GROQ_API_KEY={self.groq_api_key}")
+        env_file = self.root / ".env"
+        env_file.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+        try:
+            os.chmod(env_file, 0o600)
+        except OSError:
+            pass
+        self._log(f"GraphRAG completion provider configured: {provider} / {active_model}; embeddings: local {self.embedding_model}.")
+
     def _ensure_workspace(self) -> None:
         if sys.version_info < (3, 10) or sys.version_info >= (3, 13):
             raise GraphRAGError(
                 "Microsoft GraphRAG currently documents Python 3.10–3.12. "
                 f"The active interpreter is {sys.version.split()[0]}."
             )
-        if not self.api_key:
-            raise GraphRAGError("An OpenAI API key is required for GraphRAG indexing.")
-
+        if not self.api_key and not self.groq_api_key:
+            raise GraphRAGError("Configure OPENAI_API_KEY for GPT-6 Luna or GROQ_API_KEY for fallback.")
         self.root.mkdir(parents=True, exist_ok=True)
-        if not (self.root / "settings.yaml").exists():
-            self._log("Initializing a new Microsoft GraphRAG workspace.")
-            self._run_cli(
-                [
-                    "init",
-                    "--root", str(self.root),
-                    "--model", self.model_name,
-                    "--embedding", self.embedding_model,
-                ],
-                timeout=300,
-            )
-
-        # GraphRAG loads GRAPHRAG_API_KEY from the workspace .env file.
-        # This file is local and must not be committed to source control.
-        env_file = self.root / ".env"
-        env_file.write_text(f"GRAPHRAG_API_KEY={self.api_key}\n", encoding="utf-8")
-        try:
-            os.chmod(env_file, 0o600)
-        except OSError:
-            pass
-
-        try:
-            import yaml
-        except ImportError as exc:
-            raise GraphRAGError("PyYAML is required to configure GraphRAG.") from exc
-
-        settings_path = self.root / "settings.yaml"
-        settings = yaml.safe_load(settings_path.read_text(encoding="utf-8")) or {}
-        extract_cfg = settings.setdefault("extract_graph", {})
-        extract_cfg["entity_types"] = EDUCATION_ENTITY_TYPES
-        extract_cfg.setdefault("max_gleanings", 1)
-        settings.setdefault("snapshots", {})["graphml"] = True
-        settings_path.write_text(
-            yaml.safe_dump(settings, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
         self.input_dir.mkdir(parents=True, exist_ok=True)
+        self._start_local_embedding_server()
+
+        # Initialize the workspace structure only once. The init command may
+        # create an OpenAI-oriented template, but no index/completion request is
+        # made by init; provider settings are immediately replaced below.
+        if not (self.root / "settings.yaml").exists():
+            self._log("Creating GraphRAG workspace template before applying GPT-6 Luna/local providers.")
+            self._run_cli(["init", "--root", str(self.root), "--model", self.model_name,
+                           "--embedding", "text-embedding-3-small"], timeout=300)
+        self._write_provider_settings("openai" if self.api_key else "groq")
 
         gitignore = self.root / ".gitignore"
         if not gitignore.exists():
-            gitignore.write_text(
-                ".env\ncache/\noutput/\ninput/\n*.log\n",
-                encoding="utf-8",
-            )
+            gitignore.write_text(".env\ncache/\noutput/\ninput/\n*.log\n", encoding="utf-8")
 
     def _write_input_documents(self, course_documents: Dict[str, Any]) -> str:
         normalized_docs: Dict[str, Dict[str, str]] = {}
@@ -202,7 +346,19 @@ class GraphRAGManager:
                 "were verified curriculum evidence."
             )
 
-        digest_payload = json.dumps(normalized_docs, sort_keys=True, ensure_ascii=False)
+        digest_payload = json.dumps(
+            {
+                "documents": normalized_docs,
+                "graphrag_primary_provider": "openai",
+                "graphrag_primary_model": self.model_name,
+                "graphrag_fallback_provider": "groq",
+                "graphrag_fallback_model": self.groq_model,
+                "graphrag_embedding_model": self.embedding_model,
+                "cognet_graphrag_provider_config_version": 3,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
         digest = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
         self.index_hash = digest
 
@@ -256,6 +412,11 @@ class GraphRAGManager:
 
         self.entities = pd.read_parquet(required["entities"])
         self.relationships = pd.read_parquet(required["relationships"])
+        if self.entities.empty:
+            raise GraphRAGError(
+                f"GraphRAG produced an empty entities.parquet table using {self.active_provider}. "
+                "Check provider structured-output support, model limits, and the GraphRAG index log."
+            )
         text_path = self.output_dir / "text_units.parquet"
         if text_path.exists():
             self.text_units = pd.read_parquet(text_path)
@@ -293,6 +454,8 @@ class GraphRAGManager:
                 description=str(row.get("description", "") or ""),
                 graph_rag_id=str(row.get("id", "") or ""),
             )
+        if self.graph.number_of_nodes() == 0:
+            raise GraphRAGError("GraphRAG entity table loaded but contained no usable entity titles.")
         self.indexed = True
         self._log(
             f"Loaded GraphRAG index: {self.graph.number_of_nodes()} entities and "
@@ -305,16 +468,39 @@ class GraphRAGManager:
 
         manifest_path = self.root / ".cognet_source_hash"
         current_hash = manifest_path.read_text(encoding="utf-8").strip()
-        expected = [
-            self.output_dir / "entities.parquet",
-            self.output_dir / "relationships.parquet",
-        ]
-        if not all(p.exists() for p in expected) or not self.indexed:
-            if not all(p.exists() for p in expected):
-                self._log("Building GraphRAG entity, relationship and community index.")
+        expected = [self.output_dir / "entities.parquet", self.output_dir / "relationships.parquet"]
+        if all(p.exists() for p in expected):
+            try:
+                self._load_index_tables()
+                self._log("Existing GraphRAG index validated and reused.")
+                return True
+            except Exception as exc:
+                self._log(f"Existing GraphRAG index failed validation; rebuilding: {exc}")
+                shutil.rmtree(self.output_dir, ignore_errors=True)
+
+        attempts = []
+        providers = ["openai"]
+        if self.groq_api_key:
+            providers.append("groq")
+
+        for provider in providers:
+            try:
+                self._write_provider_settings(provider)
+                self._log(f"Starting GraphRAG indexing with {provider} completion provider.")
+                shutil.rmtree(self.output_dir, ignore_errors=True)
                 self._run_cli(["index", "--root", str(self.root)], timeout=7200)
-        self._load_index_tables()
-        return True
+                self._load_index_tables()
+                manifest_path.write_text(current_hash, encoding="utf-8")
+                self._log(f"GraphRAG indexing succeeded using {provider} ({self.model_name if provider == 'openai' else self.groq_model}).")
+                return True
+            except Exception as exc:
+                attempts.append(f"{provider}: {type(exc).__name__}: {exc}")
+                self._log(f"GraphRAG indexing attempt with {provider} failed: {exc}")
+                shutil.rmtree(self.output_dir, ignore_errors=True)
+                if provider == "openai" and "groq" in providers:
+                    self._log("GPT-6 Luna primary failed; retrying GraphRAG indexing with Groq fallback.")
+
+        raise GraphRAGError("All GraphRAG completion providers failed. " + " | ".join(attempts)[-3500:])
 
     def _run_local_query(self, course: str) -> str:
         question = (
@@ -323,13 +509,18 @@ class GraphRAGManager:
             "relationships. Restrict the answer to evidence in the indexed course "
             "documents. Distinguish explicit curriculum statements from inferred links."
         )
+        args = ["query", "--root", str(self.root), "--method", "local", question]
         try:
-            return self._run_cli(
-                ["query", "--root", str(self.root), "--method", "local", question],
-                timeout=600,
-            )
-        except Exception as exc:
-            self._log(f"Local GraphRAG query for '{course}' was unavailable: {exc}")
+            return self._run_cli(args, timeout=600)
+        except Exception as primary_error:
+            self._log(f"GraphRAG query using {self.active_provider} failed for '{course}': {primary_error}")
+            if self.active_provider != "groq" and self.groq_api_key:
+                try:
+                    self._log(f"Retrying GraphRAG query for '{course}' using Groq fallback.")
+                    self._write_provider_settings("groq")
+                    return self._run_cli(args, timeout=600)
+                except Exception as fallback_error:
+                    self._log(f"Groq GraphRAG query fallback also failed for '{course}': {fallback_error}")
             return ""
 
     def _course_seed_entities(self, course: str) -> List[str]:
