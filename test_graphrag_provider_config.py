@@ -28,6 +28,7 @@ def test_gpt6_primary_config():
         assert completion["model_provider"] == "openai"
         assert completion["model"] == "gpt-6-luna"
         assert completion["api_key"] == "${OPENAI_API_KEY}"
+        assert completion["retry"]["max_retries"] > 1
         embedding = config["embedding_models"]["default_embedding_model"]
         assert embedding["api_base"] == manager.embedding_api_base
         assert embedding["api_key"] == "cognet-local-embedding"
@@ -45,6 +46,9 @@ def test_groq_fallback_config():
         assert completion["model_provider"] == "groq"
         assert completion["model"] == "openai/gpt-oss-120b"
         assert completion["api_key"] == "${GROQ_API_KEY}"
+        assert completion["retry"]["max_retries"] > 1
+        assert completion["call_args"]["temperature"] == 0.0
+        assert completion["call_args"]["reasoning_effort"] == "low"
 
 
 def test_app_passes_gpt6_as_graphrag_primary():

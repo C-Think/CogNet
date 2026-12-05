@@ -233,7 +233,7 @@ class GraphRAGManager:
                 "model": self.model_name,
                 "auth_method": "api_key",
                 "api_key": "${OPENAI_API_KEY}",
-                "retry": {"type": "exponential_backoff", "max_retries": 1, "base_delay": 2.0},
+                "retry": {"type": "exponential_backoff", "max_retries": 2, "base_delay": 2.0},
             }
             self.active_provider = "openai"
             active_model = self.model_name
@@ -246,6 +246,10 @@ class GraphRAGManager:
                 "model": self.groq_model,
                 "auth_method": "api_key",
                 "api_key": "${GROQ_API_KEY}",
+                # GPT-OSS 120B on Groq supports JSON-schema structured output.
+                # Keep reasoning effort bounded so GraphRAG receives concise
+                # extraction payloads rather than long reasoning traces.
+                "call_args": {"temperature": 0.0, "reasoning_effort": "low"},
                 "retry": {"type": "exponential_backoff", "max_retries": 3, "base_delay": 2.0},
             }
             self.active_provider = "groq"
@@ -496,6 +500,12 @@ class GraphRAGManager:
             except Exception as exc:
                 attempts.append(f"{provider}: {type(exc).__name__}: {exc}")
                 self._log(f"GraphRAG indexing attempt with {provider} failed: {exc}")
+                if "No entities detected" in str(exc):
+                    self._log(
+                        "GraphRAG extraction returned zero entities. Verify that the selected "
+                        "completion model supports JSON-schema structured output and inspect "
+                        "the extract_graph workflow output before treating the index as usable."
+                    )
                 shutil.rmtree(self.output_dir, ignore_errors=True)
                 if provider == "openai" and "groq" in providers:
                     self._log("GPT-6 Luna primary failed; retrying GraphRAG indexing with Groq fallback.")
