@@ -11,7 +11,10 @@ assert 'university_url' in ast.get_source_segment(s, methods['run'])
 assert 'checking same-site linked documents' in ast.get_source_segment(s, methods['_process_html_url'])
 assert 'topic_extraction_errors' in s
 assert 'topic_validation_warnings' in s
-assert 'gpt-6-luna' not in s
+assert 'gpt-6-luna' in s
+assert 'ChatGroq' in s
+assert 'with_fallbacks' in s
+assert 'ChatOpenAI(model=primary, api_key=openai_key)' in s
 assert 'gpt-3.5-turbo' not in s
 assert 'Official university website URL (optional)' in s
-print('PASS: Phase 1 topic diagnostics, Phase 2 bounded internal curriculum crawl, manual official-URL seed, and explicit model validation are present.')
+print('PASS: Phase 1 topic diagnostics, Phase 2 bounded internal curriculum crawl, manual official-URL seed, and GPT-6 primary and Groq fallback routing are present.')

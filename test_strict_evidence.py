@@ -21,7 +21,8 @@ proposals=[
  {'topic':'Neural Networks','description':'A curriculum topic','evidence_quote':quote,'source_page':25},
 ]
 ns={'re':re,'np':np,'json':json,'ChatPromptTemplate':PromptTemplate,'SystemMessage':Message,'HumanMessage':Message,'StrOutputParser':Parser,
-    'safe_llm_call':lambda chain, inputs: json.dumps(proposals),'_parse_json_array':lambda raw: json.loads(raw)}
+    'safe_llm_call':lambda chain, inputs: json.dumps(proposals),'_parse_json_array':lambda raw: json.loads(raw),
+    'prompt_guard_filter_passages':lambda passages, evidence: passages}
 exec(compile(ast.Module(body=[node],type_ignores=[]),str(APP),'exec'),ns)
 extract=ns['_extract_three_course_topics']
 passages=[{'page':25,'text':quote}]

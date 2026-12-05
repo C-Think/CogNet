@@ -16,7 +16,9 @@ from dataclasses import dataclass, field
 from PIL import Image
 
 import streamlit as st
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_openai import ChatOpenAI
+from langchain_groq import ChatGroq
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
@@ -46,9 +48,12 @@ LOGO_PATH = os.path.join(BASE_DIR, "CognetAdvisor.png")
 if not os.path.exists(LOGO_PATH):
     LOGO_PATH = None
 
-DEFAULT_MODEL = "gpt-4.1-mini"
-FALLBACK_MODEL = None  # No silent downgrade to an unrelated/obsolete model.
+DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 MODEL_NAME = os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
+LOCAL_EMBEDDING_MODEL = os.environ.get(
+    "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+)
 
 
 def load_api_key():
@@ -87,25 +92,155 @@ def get_model_name():
     return MODEL_NAME
 
 
-def build_llm():
-    """Build the explicitly configured OpenAI chat model without silent fallback."""
-    primary = get_model_name()
-    api_key = load_api_key()
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is missing. Enter it in the sidebar or configure Streamlit Secrets.")
-    is_reasoning_model = str(primary).startswith(("o1", "o3", "o4"))
-    kwargs = {"model": primary, "api_key": api_key}
-    if not is_reasoning_model:
-        kwargs["temperature"] = 0.2
-    client = ChatOpenAI(**kwargs)
+def _get_secret_or_env(name: str, default=None):
     try:
-        client.invoke("Reply with the single word OK.")
+        if name in st.secrets:
+            value = st.secrets[name]
+            if value:
+                return str(value)
+    except Exception:
+        pass
+    return os.environ.get(name, default)
+
+
+def build_llm():
+    """
+    Configure GPT-6 Luna as the primary chat model and Groq as an automatic
+    runtime fallback. No custom temperature is sent to GPT-6 Luna.
+
+    The returned LangChain RunnableWithFallbacks retries the same invocation
+    through Groq only when the primary invocation raises an exception.
+    """
+    primary = get_model_name() or DEFAULT_MODEL
+    openai_key = load_api_key()
+    if not openai_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY is missing. Configure it in Streamlit Secrets "
+            "or enter it in the sidebar. GPT-6 Luna is the required primary model."
+        )
+
+    primary_client = ChatOpenAI(model=primary, api_key=openai_key)
+    groq_key = _get_secret_or_env("GROQ_API_KEY")
+    groq_model = _get_secret_or_env("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+
+    if groq_key:
+        fallback_client = ChatGroq(model=groq_model, api_key=groq_key)
+        llm = primary_client.with_fallbacks(
+            [fallback_client], exceptions_to_handle=(Exception,)
+        )
+        active_label = f"{primary} (primary) → {groq_model} via Groq (fallback)"
+    else:
+        llm = primary_client
+        active_label = f"{primary} (primary; Groq fallback not configured)"
+        try:
+            st.warning(
+                "GROQ_API_KEY is not configured. GPT-6 Luna remains active, "
+                "but automatic Groq fallback is disabled until you add the key "
+                "to Streamlit Secrets."
+            )
+        except Exception:
+            pass
+
+    return llm, active_label
+
+
+def _prompt_guard_key():
+    return _get_secret_or_env("GROQ_API_KEY")
+
+
+def _split_for_prompt_guard(text: str, max_chars: int = 700):
+    """Conservatively split untrusted text below Prompt Guard's 512-token limit."""
+    text = str(text or "").strip()
+    if not text:
+        return []
+    chunks, remaining = [], text
+    while remaining:
+        if len(remaining) <= max_chars:
+            chunks.append(remaining)
+            break
+        cut = remaining.rfind(" ", 0, max_chars)
+        if cut < max_chars // 2:
+            cut = max_chars
+        chunks.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    return chunks
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def prompt_guard_classify(text: str):
+    """Classify untrusted text through Groq's Prompt Guard 2 endpoint.
+
+    Returns (status, detail), where status is BENIGN, MALICIOUS, or UNAVAILABLE.
+    Prompt Guard is a binary classifier, not a reasoning model.
+    """
+    api_key = _prompt_guard_key()
+    if not api_key:
+        return "UNAVAILABLE", "GROQ_API_KEY is not configured."
+    pieces = _split_for_prompt_guard(text)
+    if not pieces:
+        return "BENIGN", "No text to scan."
+
+    endpoint = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    for index, piece in enumerate(pieces, start=1):
+        payload = {
+            "model": _get_secret_or_env("PROMPT_GUARD_MODEL", "meta-llama/llama-prompt-guard-2-86m"),
+            "messages": [{"role": "user", "content": piece}],
+            "max_tokens": 16,
+        }
+        try:
+            response = requests.post(endpoint, headers=headers, json=payload, timeout=25)
+            response.raise_for_status()
+            result = response.json()["choices"][0]["message"]["content"].strip().upper()
+        except Exception as exc:
+            return "UNAVAILABLE", f"Prompt Guard request failed: {type(exc).__name__}: {str(exc)[:220]}"
+
+        if "MALICIOUS" in result:
+            return "MALICIOUS", f"Prompt Guard detected a malicious instruction in segment {index}/{len(pieces)}."
+        if "BENIGN" not in result:
+            return "UNAVAILABLE", f"Prompt Guard returned an unrecognized classification: {result[:100]}"
+    return "BENIGN", f"Prompt Guard screened {len(pieces)} segment(s)."
+
+
+def prompt_guard_filter_passages(passages, evidence):
+    """Screen combined retrieved curriculum text before LLM prompting.
+
+    If malicious instructions are found, none of the retrieved passage bundle is
+    sent to the topic-extraction LLM. This avoids making many API calls and keeps
+    the security decision conservative.
+    """
+    passages = list(passages or [])
+    if not passages:
+        return passages
+    combined = "\n\n[CURRICULUM PASSAGE]\n".join(
+        item.get("text", "") if isinstance(item, dict) else str(item)
+        for item in passages
+    )
+    status, detail = prompt_guard_classify(combined)
+    if status == "MALICIOUS":
+        evidence.setdefault("prompt_guard_rejections", []).append(detail)
+        return []
+    if status == "UNAVAILABLE":
+        evidence.setdefault("prompt_guard_warnings", []).append(detail)
+        # Fail open on classifier outages to avoid silently discarding valid curriculum.
+    else:
+        evidence.setdefault("prompt_guard_scans", []).append(detail)
+    return passages
+
+
+def build_embeddings():
+    """Create local embeddings for Chroma without consuming OpenAI credits."""
+    try:
+        return HuggingFaceEmbeddings(
+            model_name=LOCAL_EMBEDDING_MODEL,
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True},
+        )
     except Exception as exc:
         raise RuntimeError(
-            f"Configured OpenAI model '{primary}' could not be initialized: {type(exc).__name__}: {exc}. "
-            "Check OPENAI_MODEL and API access; CogNet will not silently switch models."
+            "Could not initialize local Sentence Transformers embeddings "
+            f"('{LOCAL_EMBEDDING_MODEL}'): {type(exc).__name__}: {exc}"
         ) from exc
-    return client, primary
 
 
 def check_password() -> bool:
@@ -1736,6 +1871,10 @@ def _extract_three_course_topics(course, evidence, profile, llm):
                 return True
         return False
 
+    # Treat retrieved curriculum text as untrusted data. Screen it before it is
+    # embedded in an instruction-bearing LLM prompt.
+    passages = prompt_guard_filter_passages(passages, evidence)
+
     evidence_payload = {
         "course": course,
         "source_url": evidence.get("source_url", ""),
@@ -2080,6 +2219,10 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
         topics = _extract_three_course_topics(course, evidence, profile, llm)
         for extraction_error in evidence.get("topic_extraction_errors", [])[:5]:
             cg.add_reasoning_step(f"{course}: topic extraction diagnostic: {extraction_error}")
+        for guard_rejection in evidence.get("prompt_guard_rejections", [])[:5]:
+            cg.add_reasoning_step(f"{course}: Prompt Guard security rejection: {guard_rejection}")
+        for guard_warning in evidence.get("prompt_guard_warnings", [])[:5]:
+            cg.add_reasoning_step(f"{course}: Prompt Guard availability warning: {guard_warning}")
         for validation_warning in evidence.get("topic_validation_warnings", [])[:5]:
             cg.add_reasoning_step(f"{course}: topic evidence validation: {validation_warning}")
         cg.graph_rag_metadata["course_sources"][course] = {
@@ -3107,7 +3250,7 @@ def main():
                 st.rerun()
             api_key = saved
         else:
-            api_key = st.text_input("OpenAI API Key", type="password")
+            api_key = st.text_input("OpenAI API Key (GPT-6 Luna primary)", type="password")
             remember = st.checkbox("Remember my API key")
             if api_key and remember:
                 save_api_key(api_key)
@@ -3146,12 +3289,30 @@ def main():
         if not courses:
             st.warning("Please enter at least one course.")
             st.stop()
+
+        if _prompt_guard_key():
+            user_supplied_context = "\n".join(
+                [university or "", university_url or "", *courses]
+            )
+            guard_status, guard_detail = prompt_guard_classify(user_supplied_context)
+            if guard_status == "MALICIOUS":
+                st.error("Prompt Guard blocked this submission because it appears to contain a prompt-injection or jailbreak instruction. Please remove the instruction and submit academic information only.")
+                st.stop()
+            elif guard_status == "UNAVAILABLE":
+                st.warning(f"Prompt Guard could not screen the profile fields: {guard_detail}")
+
         if st.button("Start Assessment", type="primary"):
             st.session_state["start_assessment"] = True
 
     llm, active_model = build_llm()
-    st.sidebar.caption(f"🧠 Active model: `{active_model}`")
-    embeddings = OpenAIEmbeddings()
+    st.sidebar.caption(f"🧠 LLM routing: `{active_model}`")
+    st.sidebar.caption(f"🔎 Local embeddings: `{LOCAL_EMBEDDING_MODEL}`")
+    guard_model = _get_secret_or_env("PROMPT_GUARD_MODEL", "meta-llama/llama-prompt-guard-2-86m")
+    if _prompt_guard_key():
+        st.sidebar.caption(f"🛡️ Prompt security: `{guard_model}` via Groq")
+    else:
+        st.sidebar.warning("Prompt Guard is not active: configure GROQ_API_KEY to enable security scanning and Groq fallback.")
+    embeddings = build_embeddings()
 
     for k, v in [("start_assessment", False), ("answers", []),
                  ("agent", FSLSMAgent(llm)), ("profile", None),
