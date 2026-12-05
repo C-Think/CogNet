@@ -148,6 +148,20 @@ def _prompt_guard_key():
     return _get_secret_or_env("GROQ_API_KEY")
 
 
+def _prompt_guard_score_is_malicious(score: float, threshold: float = 0.5) -> bool:
+    """Return whether Prompt Guard's malicious-probability score crosses threshold."""
+    try:
+        score = float(score)
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        raise ValueError("Prompt Guard score and threshold must be numeric.")
+    if not 0.0 <= score <= 1.0:
+        raise ValueError("Prompt Guard score must be between 0 and 1.")
+    if not 0.0 < threshold < 1.0:
+        threshold = 0.5
+    return score >= threshold
+
+
 def _split_for_prompt_guard(text: str, max_chars: int = 700):
     """Conservatively split untrusted text below Prompt Guard's 512-token limit."""
     text = str(text or "").strip()
@@ -195,11 +209,32 @@ def prompt_guard_classify(text: str):
         except Exception as exc:
             return "UNAVAILABLE", f"Prompt Guard request failed: {type(exc).__name__}: {str(exc)[:220]}"
 
+        # Groq's hosted Prompt Guard endpoint can return a numeric jailbreak
+        # probability rather than the literal labels used by local Transformers.
+        # Interpret values in [0, 1] as the malicious/jailbreak probability.
         if "MALICIOUS" in result:
-            return "MALICIOUS", f"Prompt Guard detected a malicious instruction in segment {index}/{len(pieces)}."
-        if "BENIGN" not in result:
-            return "UNAVAILABLE", f"Prompt Guard returned an unrecognized classification: {result[:100]}"
-    return "BENIGN", f"Prompt Guard screened {len(pieces)} segment(s)."
+            return "MALICIOUS", f"Prompt Guard classified segment {index}/{len(pieces)} as MALICIOUS."
+        if "BENIGN" in result:
+            continue
+        try:
+            score = float(result)
+        except (TypeError, ValueError):
+            return "UNAVAILABLE", f"Prompt Guard returned an unsupported response: {result[:100]}"
+        if not 0.0 <= score <= 1.0:
+            return "UNAVAILABLE", f"Prompt Guard returned a score outside [0, 1]: {score}"
+        threshold_raw = _get_secret_or_env("PROMPT_GUARD_MALICIOUS_THRESHOLD", "0.5")
+        try:
+            threshold = float(threshold_raw)
+        except (TypeError, ValueError):
+            threshold = 0.5
+        if not 0.0 < threshold < 1.0:
+            threshold = 0.5
+        if _prompt_guard_score_is_malicious(score, threshold):
+            return "MALICIOUS", (
+                f"Prompt Guard detected a malicious instruction in segment "
+                f"{index}/{len(pieces)} (score={score:.6f}, threshold={threshold:.3f})."
+            )
+    return "BENIGN", f"Prompt Guard screened {len(pieces)} segment(s); all scores were below the malicious threshold."
 
 
 def prompt_guard_filter_passages(passages, evidence):
@@ -1735,6 +1770,14 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         "learning outcomes", "course objectives", "lecture topics", "weekly topics",
         "module contents", "modules:", "students will learn", "this course covers",
         "will cover", "covers the following", "unit i", "unit 1", "week 1",
+        "course description", "course synopsis", "course learning outcomes",
+    )
+    # Exclude profile-booklet/contact/navigation material that can co-occur with
+    # curriculum words but is not evidence for a course topic.
+    NON_CURRICULUM_NOISE = (
+        "@", "linkedin.com", "http://", "https://", "email:", "e-mail:",
+        "contact details", "graduate profile", "personal profile", "curriculum vitae",
+        "resume", "cv:", "phone:", "mobile:",
     )
 
     def norm(value):
@@ -1748,8 +1791,26 @@ def _extract_three_course_topics(course, evidence, profile, llm):
                          f"bachelor of science {course_norm}"}
 
     def is_curriculum_passage(passage):
-        value = norm(passage.get("text", ""))
-        return any(norm(marker) in value for marker in CURRICULUM_CONTEXT)
+        raw = str(passage.get("text", "") or "")
+        value = norm(raw)
+        if not any(norm(marker) in value for marker in CURRICULUM_CONTEXT):
+            return False
+        lower = raw.lower()
+        # Contact/profile pages are not curriculum evidence even if a broad
+        # document heading contains the word "course" or "contents".
+        if any(marker in lower for marker in NON_CURRICULUM_NOISE):
+            return False
+        # Require an explicit course-specific anchor in the same source passage.
+        # This prevents a topic from another programme/course being attributed
+        # to the currently analysed course merely because it shares a PDF.
+        course_aliases = {course_norm}
+        course_aliases.add(course_norm.replace(" ", ""))
+        course_aliases.update({
+            course_norm.replace(" artificial intelligence", " ai").strip(),
+            course_norm.replace(" computer networks", " networks").strip(),
+        })
+        compact = norm(raw)
+        return any(alias and alias in compact for alias in course_aliases)
 
     def exact_topic_in_quote(topic, quote):
         value = norm(topic)
@@ -1954,6 +2015,7 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         unit = indexed_text_unit_match(source_quote, name)
         connected = bool(entity and relationship_connects_course(entity))
         status = "GraphRAG-grounded" if entity and unit and connected else "Curriculum-grounded (source passage)"
+        evidence_confidence = 1.0 if status == "GraphRAG-grounded" else 0.8
         try:
             page_value = int(passage.get("page")) if passage.get("page") is not None else None
         except (TypeError, ValueError):
@@ -1968,7 +2030,8 @@ def _extract_three_course_topics(course, evidence, profile, llm):
         cleaned_topics.append({
             "topic": name, "description": str(item.get("description", ""))[:700],
             "evidence": source_quote[:500], "evidence_quote": source_quote[:500],
-            "evidence_status": status, "source_page": page_value,
+            "evidence_status": status, "evidence_confidence": evidence_confidence,
+            "source_page": page_value,
             "source_passage": str(passage.get("text", ""))[:1100],
             "matched_graph_entity": str(entity.get("title", "")) if entity else "",
             "matched_text_unit_id": str(unit.get("text_unit_id", "")) if unit else "",
@@ -2007,7 +2070,8 @@ def _extract_three_course_topics(course, evidence, profile, llm):
             cleaned_topics.append({
                 "topic": title, "description": str(entity.get("description", ""))[:700],
                 "evidence": quote, "evidence_quote": quote,
-                "evidence_status": "GraphRAG-grounded", "source_page": page_value,
+                "evidence_status": "GraphRAG-grounded", "evidence_confidence": 1.0,
+                "source_page": page_value,
                 "source_passage": str(passage.get("text", ""))[:1100],
                 "matched_graph_entity": title,
                 "matched_text_unit_id": str(unit.get("text_unit_id", "")),
@@ -2028,6 +2092,7 @@ def _extract_three_course_topics(course, evidence, profile, llm):
             "description": "Inferred placeholder: no valid course-topic evidence passed strict source, context and entity checks.",
             "evidence": "", "evidence_quote": "",
             "evidence_status": "Inferred; no verifiable course-specific topic evidence",
+            "evidence_confidence": 0.0,
             "source_page": None, "source_passage": "", "matched_graph_entity": "",
             "matched_text_unit_id": "", "visual_affinity": 0.5,
             "practical_affinity": 0.5, "active_affinity": 0.5,
@@ -2244,12 +2309,13 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
                 + topic["structured_affinity"] * profile["global"]
             ) / 4.0
             graph_support = float(np.clip(topic.get("graph_support", 0.0), 0.0, 1.0))
-            relevance_score = 0.75 * cognitive_alignment + 0.25 * graph_support
+            evidence_confidence = float(np.clip(topic.get("evidence_confidence", 0.0), 0.0, 1.0))
+            relevance_score = (0.75 * cognitive_alignment + 0.25 * graph_support) * evidence_confidence
             topic_scores.append(relevance_score)
-            topic_records.append((topic_index, topic, cognitive_alignment, graph_support))
+            topic_records.append((topic_index, topic, cognitive_alignment, graph_support, evidence_confidence))
 
         topic_probabilities = _softmax(topic_scores, temperature=0.25)
-        for (topic_index, topic, cognitive_alignment, graph_support), probability in zip(
+        for (topic_index, topic, cognitive_alignment, graph_support, evidence_confidence), probability in zip(
             topic_records, topic_probabilities
         ):
             topic_id = f"topic::{course_index+1}::{topic_index}"
@@ -2269,6 +2335,7 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
                 "evidence": topic["evidence"],
                 "evidence_quote": topic.get("evidence_quote", topic["evidence"]),
                 "evidence_status": topic["evidence_status"],
+                "evidence_confidence": evidence_confidence,
                 "source_url": topic["source_url"],
                 "source_page": topic.get("source_page"),
                 "source_passage": topic.get("source_passage", ""),
@@ -2284,6 +2351,7 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
                 "to": topic_id,
                 "relation": "GraphRAG_retrieved_topic" if graph_support > 0 else "course_topic",
                 "prob": float(probability),
+                "evidence_confidence": evidence_confidence,
                 "attention_weight": 0.0,
                 "is_recommended_path": course == best_course,
                 "source_url": topic["source_url"],
@@ -2303,7 +2371,9 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
             unit_label = f", text unit={topic.get('matched_text_unit_id')}" if topic.get("matched_text_unit_id") else ""
             cg.add_reasoning_step(
                 f"  Topic '{topic['topic']}': P(topic|learner,course)={probability:.3f}; "
-                f"evidence={topic['evidence_status']}{page_label}{entity_label}{unit_label}{quote_label}."
+                f"evidence={topic['evidence_status']}; evidence_confidence="
+                f"{float(topic.get('evidence_confidence', 0.0)):.2f}"
+                f"{page_label}{entity_label}{unit_label}{quote_label}."
             )
         for warning in (evidence.get("topic_validation_warnings", []) or [])[:5]:
             cg.add_reasoning_step(f"  Topic evidence validation: {warning}.")
@@ -2691,9 +2761,13 @@ def get_comparative_analysis(profile, course_features, llm, student_country="Pak
     if rscore_val is not None:
         if rscore_val < 0:
             st.warning(f"⚠ **R-Score = {rscore_val:.4f}** (negative). "
-                       f"CATE model may be overfitting; treat estimates as directional.")
+                       f"The CATE model has poor out-of-sample fit; do not interpret its estimates as reliable causal evidence.")
+        elif rscore_val < 0.05:
+            st.warning(f"⚠ **R-Score = {rscore_val:.4f}** (very low). "
+                       f"The model provides little evidence of reliable treatment-effect heterogeneity. "
+                       f"Treat CATE/ITE values as exploratory, not decision-grade causal estimates.")
         else:
-            st.info(f"✓ R-Score = {rscore_val:.4f}.")
+            st.info(f"R-Score = {rscore_val:.4f}. Interpret alongside confidence intervals and validation diagnostics.")
     st.caption(f"CATE model: **{dml_model_name}** | CATE = {cate:+.4f} "
                f"(95% CI: [{cate_lo:+.4f}, {cate_hi:+.4f}])")
 
@@ -2730,6 +2804,7 @@ def get_comparative_analysis(profile, course_features, llm, student_country="Pak
             'credit_hours': feats.get('credit_hours', 'Unknown'),
             'source_type': src_type, 'source_label': src_label,
             'source_url': src_url, 'rscore': rscore_val,
+            'dataset_avg_visual': float(avg_vis),
         }
         if causal_ite > best_ite:
             best_ite, best_course = causal_ite, cname
@@ -2781,7 +2856,14 @@ def get_comparative_analysis(profile, course_features, llm, student_country="Pak
     )
 
     note = ""
-    if all_near_zero:
+    if rscore_val is not None and rscore_val < 0.05:
+        note = (f"CAUSAL MODEL RELIABILITY WARNING: R-Score = {rscore_val:.4f}, which is very low. "
+                f"The estimated CATE/ITE values are exploratory and should not be interpreted as reliable "
+                f"individual causal effects. The course recommendation should be understood primarily as "
+                f"a learning-profile/content-alignment recommendation, not a demonstrated grade-improvement effect. "
+                f"95% CI for CATE = [{cate_lo:+.4f}, {cate_hi:+.4f}]. "
+                f"All course grade-impact estimates must be interpreted cautiously.")
+    elif all_near_zero:
         note = (f"All predicted grade impacts are very close to zero (range "
                 f"[{min_ite_pct:+.2f}%, {max_ite_pct:+.2f}%], 95% CI for CATE = "
                 f"[{cate_lo_pct:+.2f}%, {cate_hi_pct:+.2f}%]). After controlling for prior GPA and "
@@ -3057,7 +3139,7 @@ def generate_pdf_report(profile, comparison_results, explanation, cg, simple_fig
         logic_data = [
             ["Base Grade (0.5 + profile*features)", f"{d.get('base_grade', 0.5):.3f}"],
             ["Course Visual Score (C_vis)", f"{d.get('C_vis', 0.5):.2f}"],
-            ["Dataset Avg Visual Score", "0.50 (approx)"],
+            ["Dataset Avg Visual Score", f"{d.get('dataset_avg_visual', 0.5):.3f}"],
             ["CATE (Avg effect)", f"{d.get('cate', 0):+.4f}"],
             ["Predicted Grade Impact (ITE)", f"{iv:+.4f} ({iv_pct:+.2f}%)"],
             ["Final Predicted Grade", f"{d.get('predicted_grade', 0):.3f}"]

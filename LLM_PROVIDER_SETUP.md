@@ -11,7 +11,8 @@
 
 - Security classifier: `meta-llama/llama-prompt-guard-2-86m` through the Groq API.
 - Configure it with `PROMPT_GUARD_MODEL` and the same `GROQ_API_KEY`.
-- The classifier is not a reasoning/chat fallback. It returns a binary `BENIGN` / `MALICIOUS` classification.
+- The classifier is not a reasoning/chat fallback. Groq may expose its result as a numeric malicious/jailbreak probability (0 to 1), rather than a literal `BENIGN` / `MALICIOUS` label. CogNet accepts either representation.
+- The default numeric decision threshold is `0.5`; scores at or above the threshold are treated as malicious. You can override it with `PROMPT_GUARD_MALICIOUS_THRESHOLD` in Streamlit Secrets. This is an operational threshold, not a universal guarantee; tune it using benign and attack examples from your application.
 - CogNet screens the submitted university/course context and retrieved curriculum passages before they are placed in an instruction-bearing topic-extraction prompt.
 - Retrieved passages are combined and split into conservative segments below the model's 512-token context limit. If a malicious segment is detected, the retrieved passage bundle is withheld from the topic-extraction LLM and the event is added to the reasoning diagnostics.
 - If the Prompt Guard API is temporarily unavailable, CogNet records a warning and continues (fail-open) so an outage does not silently erase curriculum evidence. For a strict fail-closed deployment, change this policy deliberately and test its effect on availability.
@@ -33,6 +34,7 @@ OPENAI_MODEL = "gpt-6-luna"
 GROQ_API_KEY = "your-groq-key"
 GROQ_MODEL = "openai/gpt-oss-120b"
 PROMPT_GUARD_MODEL = "meta-llama/llama-prompt-guard-2-86m"
+PROMPT_GUARD_MALICIOUS_THRESHOLD = "0.5"
 LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 ```
 
