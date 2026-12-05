@@ -49,7 +49,7 @@ class GraphRAGManager:
         self,
         base_dir: str | Path,
         api_key: str,
-        model_name: str = "gpt-4.1-mini",
+        model_name: str = "gpt-6-luna",
         embedding_model: Optional[str] = None,
         log_callback=None,
     ):
@@ -58,7 +58,7 @@ class GraphRAGManager:
         self.input_dir = self.root / "input"
         self.output_dir = self.root / "output"
         self.api_key = (api_key or "").strip()
-        self.model_name = (model_name or "gpt-4.1-mini").strip()
+        self.model_name = (model_name or "gpt-6-luna").strip()
         self.embedding_model = embedding_model or os.environ.get(
             "GRAPHRAG_EMBEDDING_MODEL", "text-embedding-3-small"
         )
@@ -408,17 +408,29 @@ class GraphRAGManager:
                 reverse=True,
             )
 
+            raw_source = (course_documents or {}).get(str(course), {})
+            if not isinstance(raw_source, dict):
+                raw_source = {"text": str(raw_source or "")}
             source = source_map.get(str(course), {"text": "", "source_url": ""})
+            # Preserve the exact page-addressable evidence passages built during
+            # source ingestion. Without this hand-off the topic extractor receives
+            # graph entities but no verifiable original curriculum quotations.
+            evidence_passages = list(raw_source.get("evidence_passages", []) or [])
             results[str(course)] = {
                 "course": str(course),
                 "local_answer": local_answer,
                 "seed_entities": seeds,
                 "graph_entities": node_records[:18],
                 "graph_relationships": selected_edges[:24],
+                "graph_text_units": [],
                 "curriculum_excerpt": source["text"][:7000],
+                "evidence_passages": evidence_passages,
+                "course_specific_evidence_count": len(evidence_passages),
                 "source_url": source["source_url"],
+                "institution": raw_source.get("institution", ""),
+                "source_title": raw_source.get("source_title", ""),
                 "source_backed": len(source["text"].strip()) >= 80,
-                "retrieval_engine": "Microsoft GraphRAG local search + indexed graph neighborhood",
+                "retrieval_engine": "Microsoft GraphRAG local search + indexed graph neighborhood + original source passages",
             }
 
         self.course_retrieval = results

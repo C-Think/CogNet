@@ -2200,7 +2200,8 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
             "index_hash": graph_context.get("index_hash"),
             "entity_count": graph_context.get("entity_count", 0),
             "relationship_count": graph_context.get("relationship_count", 0),
-            "retrieval_engine": "Microsoft GraphRAG" if graph_context.get("indexed") else "Unavailable",
+            "retrieval_engine": "Microsoft GraphRAG" if graph_context.get("indexed") else graph_context.get("retrieval_mode", "Unavailable"),
+            "graph_error": graph_context.get("error", ""),
             "course_sources": {},
         },
     )
@@ -2216,6 +2217,10 @@ def generate_comparative_cognitive_graph(student_name, profile, courses, course_
         f"{cg.graph_rag_metadata['entity_count']} entities and "
         f"{cg.graph_rag_metadata['relationship_count']} relationships."
     )
+    if graph_context.get("error"):
+        cg.add_reasoning_step(f"GraphRAG indexing diagnostic: {str(graph_context.get('error'))[:700]}")
+    if graph_context.get("retrieval_mode") == "source_passage_fallback":
+        cg.add_reasoning_step("Topic extraction mode: source-passage fallback; topics can be curriculum-grounded by exact original-text evidence, but are not labelled GraphRAG-grounded.")
 
     context_nodes = []
     for value, label in [
@@ -3610,7 +3615,7 @@ def main():
                         api_key=api_key,
                         # GraphRAG uses an API model identifier; keep it separate
                         # from the app's UI model label, which may not be an API model.
-                        model_name=os.environ.get("GRAPHRAG_MODEL", "gpt-4.1-mini"),
+                        model_name=os.environ.get("GRAPHRAG_MODEL", get_model_name() or DEFAULT_MODEL),
                         log_callback=lambda message: st.session_state.rag_log.append(
                             f"[GraphRAG] {message}"
                         ),
@@ -3624,13 +3629,58 @@ def main():
                         "[GraphRAG] Course-specific local retrieval completed."
                     )
                 except Exception as graph_error:
+                    graph_error_text = f"{type(graph_error).__name__}: {graph_error}"
                     st.session_state.rag_log.append(
-                        f"[GraphRAG] UNAVAILABLE: {type(graph_error).__name__}: {graph_error}"
+                        f"[GraphRAG] UNAVAILABLE: {graph_error_text}"
+                    )
+                    # Critical fallback: GraphRAG indexing may fail because its
+                    # separate indexing/embedding API is unavailable. Do not discard
+                    # the independently retrieved and page-addressable curriculum
+                    # passages. The topic extractor can still validate exact topic
+                    # phrases against the original source text. These topics are
+                    # labelled Curriculum-grounded (source passage), never GraphRAG-grounded.
+                    fallback_courses = {}
+                    for course_name, document in (prep.course_documents or {}).items():
+                        if not isinstance(document, dict):
+                            continue
+                        passages = document.get("evidence_passages", []) or []
+                        fallback_courses[str(course_name)] = {
+                            "course": str(course_name),
+                            "source_url": document.get("source_url", ""),
+                            "institution": document.get("institution", university or ""),
+                            "source_title": document.get("source_title", ""),
+                            "source_backed": len(str(document.get("text", "") or "").strip()) >= 80,
+                            "curriculum_excerpt": str(document.get("text", "") or "")[:7000],
+                            "evidence_passages": passages,
+                            "course_specific_evidence_count": len(passages),
+                            "graph_entities": [],
+                            "graph_relationships": [],
+                            "graph_text_units": [],
+                            "seed_entities": [],
+                            "topic_extraction_diagnostics": [
+                                "GraphRAG index unavailable; using original page-addressable university curriculum passages for strict source-only topic validation.",
+                                f"GraphRAG failure: {graph_error_text[:500]}",
+                            ],
+                        }
+                    graph_context = {
+                        "indexed": False,
+                        "index_hash": None,
+                        "entity_count": 0,
+                        "relationship_count": 0,
+                        "courses": fallback_courses,
+                        "error": graph_error_text,
+                        "retrieval_mode": "source_passage_fallback",
+                    }
+                    st.session_state.rag_log.append(
+                        "[Evidence fallback] Preserved original source passages for "
+                        f"{sum(len(v.get('evidence_passages', [])) for v in fallback_courses.values())} "
+                        "course-specific passage(s); topic extraction remains source-validated."
                     )
                     st.warning(
-                        "GraphRAG indexing/retrieval could not be completed. "
-                        "The application will continue, but inferred topic nodes will "
-                        "be marked as non-GraphRAG evidence in both graphs."
+                        "Microsoft GraphRAG indexing is unavailable. CogNet will still "
+                        "extract topics from retrieved university curriculum passages and "
+                        "verify each topic against its original source. These results will "
+                        "be labelled source-grounded, not GraphRAG-grounded."
                     )
 
                 cg = generate_comparative_cognitive_graph(
